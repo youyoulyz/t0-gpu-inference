@@ -367,6 +367,18 @@ pub struct ForLoop {
     pub step: u32,
 }
 
+/// Multi-accumulator loop handle (returned by `for_range_with_accs_runtime`).
+#[derive(Clone, Debug)]
+pub struct ForLoopAccs {
+    pub header: BlockId,
+    pub body: BlockId,
+    pub exit: BlockId,
+    pub iv: Value,
+    pub accs: Vec<Value>,
+    pub results: Vec<Value>,
+    pub step: u32,
+}
+
 /// 带累加器的 For 循环句柄（由 `for_range_with_acc` 返回）
 #[derive(Clone, Debug)]
 pub struct ForLoopAcc {
@@ -1423,6 +1435,51 @@ impl TileFunc {
         self.switch_to_block(body);
 
         ForLoopAcc { header, body, exit, iv, acc, result, step }
+    }
+
+    /// Create a runtime-bounds for loop with multiple carried accumulators.
+    /// Loop-carried values accs[i] = new_accs[i] each iteration.
+    pub fn for_range_with_accs_runtime(
+        &mut self, start: Value, end: Value, step: u32,
+        inits: Vec<Value>, tys: Vec<TileType>,
+    ) -> ForLoopAccs {
+        assert_eq!(inits.len(), tys.len());
+        let header = self.new_block();
+        let body = self.new_block();
+        let exit = self.new_block();
+
+        let mut header_args = vec![start];
+        header_args.extend(inits.iter().copied());
+        self.branch(header, header_args);
+
+        self.switch_to_block(header);
+        let iv = self.add_block_param(header, TileType::Scalar(ScalarDType::U32));
+        let mut accs = Vec::with_capacity(tys.len());
+        for ty in &tys {
+            accs.push(self.add_block_param(header, ty.clone()));
+        }
+
+        let cond = self.cmp_lt(iv, end);
+
+        let mut results = Vec::with_capacity(tys.len());
+        for ty in &tys {
+            results.push(self.add_block_param(exit, ty.clone()));
+        }
+        self.cond_branch(cond, body, vec![], exit, accs.clone());
+
+        self.switch_to_block(body);
+        ForLoopAccs { header, body, exit, iv, accs, results, step }
+    }
+
+    /// Close a multi-accumulator loop.
+    pub fn end_for_accs(&mut self, lp: &ForLoopAccs, new_accs: Vec<Value>) {
+        assert_eq!(new_accs.len(), lp.accs.len());
+        let step_val = self.const_u32(lp.step);
+        let iv_next = self.add(lp.iv, step_val);
+        let mut args = vec![iv_next];
+        args.extend(new_accs);
+        self.branch(lp.header, args);
+        self.switch_to_block(lp.exit);
     }
 
     // ════════════════════════════════════════════════════════

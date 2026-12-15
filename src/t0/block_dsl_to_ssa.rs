@@ -46,6 +46,10 @@ pub fn block_to_ssa(kb: &BlockKernel) -> Result<TileFunc, String> {
     let mut loop_map: HashMap<usize, ForLoop> = HashMap::new();
     // Active ForLoopAcc handles keyed by ForAccBegin node index
     let mut acc_loop_map: HashMap<usize, super::tile_ssa::ForLoopAcc> = HashMap::new();
+    // Active ForLoopAccs handles keyed by ForAccsBegin node index
+    let mut accs_loop_map: HashMap<usize, super::tile_ssa::ForLoopAccs> = HashMap::new();
+    // Results of closed ForAccs loops (for subsequent ForAccsResult nodes)
+    let mut accs_result_map: HashMap<usize, super::tile_ssa::ForLoopAccs> = HashMap::new();
 
     for (i, node) in nodes.iter().enumerate() {
         // ForBegin/ForEnd/ForAccBegin/ForAccEnd/ForAccResult are handled inline
@@ -101,6 +105,49 @@ pub fn block_to_ssa(kb: &BlockKernel) -> Result<TileFunc, String> {
                 let lp = acc_loop_map.remove(begin_node)
                     .ok_or_else(|| format!("ForAccResult: no matching ForAccBegin for node {}", begin_node))?;
                 val_map.insert(i, lp.result);
+                continue;
+            }
+            BNode::ForAccsBegin { start, end, step, init_accs } => {
+                let start_v = val_map.get(&start.0).copied()
+                    .ok_or_else(|| format!("ForAccsBegin: start BVal {} not mapped", start.0))?;
+                let end_v = val_map.get(&end.0).copied()
+                    .ok_or_else(|| format!("ForAccsBegin: end BVal {} not mapped", end.0))?;
+                let mut inits = Vec::with_capacity(init_accs.len());
+                let mut tys = Vec::with_capacity(init_accs.len());
+                for ia in init_accs {
+                    let v = val_map.get(&ia.0).copied()
+                        .ok_or_else(|| format!("ForAccsBegin: init_acc BVal {} not mapped", ia.0))?;
+                    tys.push(f.value_type(v).clone());
+                    inits.push(v);
+                }
+                let lp = f.for_range_with_accs_runtime(start_v, end_v, *step, inits, tys);
+                val_map.insert(i, lp.iv);
+                accs_loop_map.insert(i, lp);
+                continue;
+            }
+            BNode::ForAccsPhi { begin_node, idx } => {
+                let lp = accs_loop_map.get(begin_node)
+                    .ok_or_else(|| format!("ForAccsPhi: no matching ForAccsBegin for node {}", begin_node))?;
+                val_map.insert(i, lp.accs[*idx]);
+                continue;
+            }
+            BNode::ForAccsEnd { begin_node, new_accs } => {
+                let mut new_vals = Vec::with_capacity(new_accs.len());
+                for na in new_accs {
+                    let v = val_map.get(&na.0).copied()
+                        .ok_or_else(|| format!("ForAccsEnd: new_acc BVal {} not mapped", na.0))?;
+                    new_vals.push(v);
+                }
+                let lp = accs_loop_map.remove(begin_node)
+                    .ok_or_else(|| format!("ForAccsEnd: no matching ForAccsBegin for node {}", begin_node))?;
+                f.end_for_accs(&lp, new_vals);
+                accs_result_map.insert(*begin_node, lp);
+                continue;
+            }
+            BNode::ForAccsResult { begin_node, idx } => {
+                let lp = accs_result_map.get(begin_node)
+                    .ok_or_else(|| format!("ForAccsResult: no matching ForAccsEnd for node {}", begin_node))?;
+                val_map.insert(i, lp.results[*idx]);
                 continue;
             }
             // IfMask/ElseMask/EndIf → ExecMaskPush/Flip/Pop TileOps
@@ -344,7 +391,9 @@ fn translate_node(
         // ── For loops are handled in block_to_ssa() main loop ──
         BNode::ForBegin { .. } | BNode::ForEnd { .. }
         | BNode::ForAccBegin { .. } | BNode::ForAccPhi { .. }
-        | BNode::ForAccEnd { .. } | BNode::ForAccResult { .. } => {
+        | BNode::ForAccEnd { .. } | BNode::ForAccResult { .. }
+        | BNode::ForAccsBegin { .. } | BNode::ForAccsPhi { .. }
+        | BNode::ForAccsEnd { .. } | BNode::ForAccsResult { .. } => {
             unreachable!("For*/ForAcc* handled inline in block_to_ssa()")
         }
 

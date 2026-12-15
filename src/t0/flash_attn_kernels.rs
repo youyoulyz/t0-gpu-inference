@@ -283,6 +283,106 @@ pub fn build_flash_attn_prefill(head_dim: u32, gqa_ratio_log2: u8) -> BlockKerne
     kb
 }
 
+
+/// Flash attention prefill writing bf16 output directly (padded GEMM layout).
+///
+/// Same algorithm as `build_flash_attn_prefill`, but stores bf16 into a
+/// `[m_pad, q_stride]` bf16 buffer so the downstream output projection can use
+/// `matmul_with_bf16_x` without a separate f32→bf16 conversion dispatch.
+pub fn build_flash_attn_prefill_bf16(head_dim: u32, gqa_ratio_log2: u8) -> BlockKernel {
+    let wg_size = head_dim;
+    let mut kb = BlockKernel::new("flash_attn_prefill_bf16", wg_size);
+
+    let q_ptr = kb.arg_ptr("Q");
+    let k_ptr = kb.arg_ptr("K");
+    let v_ptr = kb.arg_ptr("V");
+    let out_ptr = kb.arg_ptr("out");
+    let scale = kb.arg_f32("scale");
+    let head_dim_arg = kb.arg_u32("head_dim");
+    let kv_len = kb.arg_u32("kv_len");
+    let kv_stride = kb.arg_u32("kv_stride");
+    let n_heads = kb.arg_u32("n_heads");
+    let q_stride = kb.arg_u32("q_stride");
+    let pos = kb.arg_u32("pos");
+
+    let tid = kb.arange(0, wg_size);
+    let head = kb.program_id(0);
+    let row = kb.program_id(1);
+
+    let kv_h = head.shr(&mut kb, gqa_ratio_log2);
+    let kv_h_offset = kv_h.mul(&mut kb, head_dim_arg);
+    let h_offset = head.mul(&mut kb, head_dim_arg);
+
+    let zero_u = kb.const_u32(0);
+    let one_u = kb.const_u32(1);
+
+    let d_mask = tid.lt(&mut kb, head_dim_arg);
+
+    let q_row_offset = row.mul(&mut kb, q_stride);
+    let q_offset = q_row_offset.add(&mut kb, h_offset).add(&mut kb, tid);
+    let q_val = kb.load(q_ptr, q_offset, d_mask);
+
+    let lds_base = kb.lds_alloc((wg_size + 2) * 4);
+
+    let offset_max = kb.const_u32(wg_size);
+    let offset_sum = kb.const_u32(wg_size + 1);
+    let zero_f = kb.const_f32(0.0);
+    let neg_inf = kb.const_f32(f32::NEG_INFINITY);
+
+    kb.lds_store(lds_base, tid, zero_f);
+    kb.lds_store(lds_base, offset_max, neg_inf);
+    kb.lds_store(lds_base, offset_sum, zero_f);
+    kb.barrier();
+
+    let causal_end = pos.add(&mut kb, row).add(&mut kb, one_u);
+    let iter = kb.for_range(zero_u, causal_end, 1);
+    {
+        let old_max = kb.lds_load(lds_base, offset_max);
+        let old_sum = kb.lds_load(lds_base, offset_sum);
+        let old_acc = kb.lds_load(lds_base, tid);
+
+        let kv_row_base = iter.mul(&mut kb, kv_stride).add(&mut kb, kv_h_offset);
+        let k_offset = kv_row_base.add(&mut kb, tid);
+        let k_val = kb.load(k_ptr, k_offset, d_mask);
+
+        let qk = q_val.mul(&mut kb, k_val);
+        let dot = kb.wg_reduce_sum(qk);
+        let score = dot.mul(&mut kb, scale);
+
+        let v_offset = kv_row_base.add(&mut kb, tid);
+        let v_val = kb.load(v_ptr, v_offset, d_mask);
+
+        let new_max = old_max.max(&mut kb, score);
+        let diff_old = old_max.sub(&mut kb, new_max);
+        let correction = diff_old.exp(&mut kb);
+        let diff_score = score.sub(&mut kb, new_max);
+        let exp_score = diff_score.exp(&mut kb);
+
+        let old_sum_scaled = old_sum.mul(&mut kb, correction);
+        let new_sum = old_sum_scaled.add(&mut kb, exp_score);
+        let weighted_v = exp_score.mul(&mut kb, v_val);
+        let old_acc_scaled = old_acc.mul(&mut kb, correction);
+        let new_acc = old_acc_scaled.add(&mut kb, weighted_v);
+
+        kb.lds_store(lds_base, tid, new_acc);
+        kb.lds_store(lds_base, offset_max, new_max);
+        kb.lds_store(lds_base, offset_sum, new_sum);
+        kb.barrier();
+    }
+    kb.end_for(iter);
+
+    let final_sum = kb.lds_load(lds_base, offset_sum);
+    let final_acc = kb.lds_load(lds_base, tid);
+    let inv_sum = final_sum.rcp(&mut kb);
+    let result = final_acc.mul(&mut kb, inv_sum);
+
+    let out_row_offset = row.mul(&mut kb, q_stride);
+    let out_offset = out_row_offset.add(&mut kb, h_offset).add(&mut kb, tid);
+    kb.store_bf16(out_ptr, out_offset, result, d_mask);
+
+    kb
+}
+
 pub fn flash_attn_prefill_grid(n_heads: u32, head_dim: u32, seq_len: u32) -> (u32, u32) {
     (n_heads * head_dim, seq_len)
 }
@@ -544,5 +644,157 @@ mod tests {
         }
         assert!(max_err < 1e-5,
             "CPU flash prefill vs standard: max_err={}", max_err);
+    }
+}
+
+/// Single-wave (WG=32) flash attention prefill kernel for head_dim = 128,
+/// writing bf16 output to a padded [m_pad, q_dim] buffer.
+///
+/// Each lane holds 4 elements of the head (indices tid, tid+32, tid+64,
+/// tid+96). All online-softmax state (4 accumulators, max, sum) is carried
+/// across the KV loop in registers via multi-accumulator SSA loop params,
+/// so there is no LDS traffic or barrier inside the KV loop; only one
+/// wave_reduce_sum per KV position.
+///
+/// Kernarg layout: [Q:u64, K:u64, V:u64, out:u64, scale:f32,
+///                  kv_stride:u32, q_stride:u32, pos:u32]
+/// Grid: (n_heads * 32, seq_len, 1)
+pub fn build_flash_attn_prefill_w32_bf16(gqa_ratio_log2: u8) -> BlockKernel {
+    let mut kb = BlockKernel::new("flash_attn_prefill_w32_bf16", 32);
+
+    let q_ptr = kb.arg_ptr("Q");
+    let k_ptr = kb.arg_ptr("K");
+    let v_ptr = kb.arg_ptr("V");
+    let out_ptr = kb.arg_ptr("out");
+    let scale = kb.arg_f32("scale");
+    let kv_stride = kb.arg_u32("kv_stride");
+    let q_stride = kb.arg_u32("q_stride");
+    let pos = kb.arg_u32("pos");
+
+    let tid = kb.arange(0, 32);
+    let head = kb.program_id(0);
+    let row = kb.program_id(1);
+
+    let c_32 = kb.const_u32(32);
+    let c_64 = kb.const_u32(64);
+    let c_96 = kb.const_u32(96);
+    let c_128 = kb.const_u32(128);
+    let zero_u = kb.const_u32(0);
+    let one_u = kb.const_u32(1);
+    let wg_u = kb.const_u32(32);
+    let all = tid.lt(&mut kb, wg_u);
+
+    let kv_h = head.shr(&mut kb, gqa_ratio_log2);
+    let h_offset = head.mul(&mut kb, c_128);
+    let kv_h_offset = kv_h.mul(&mut kb, c_128);
+
+    let q_row = row.mul(&mut kb, q_stride);
+    let q_base = q_row.add(&mut kb, h_offset);
+    let qo0 = q_base.add(&mut kb, tid);
+    let qo1 = q_base.add(&mut kb, c_32).add(&mut kb, tid);
+    let qo2 = q_base.add(&mut kb, c_64).add(&mut kb, tid);
+    let qo3 = q_base.add(&mut kb, c_96).add(&mut kb, tid);
+
+    let q0 = kb.load(q_ptr, qo0, all);
+    let q1 = kb.load(q_ptr, qo1, all);
+    let q2 = kb.load(q_ptr, qo2, all);
+    let q3 = kb.load(q_ptr, qo3, all);
+
+    let zero_f = kb.const_f32(0.0);
+    let neg_inf = kb.const_f32(f32::NEG_INFINITY);
+    let causal_end = pos.add(&mut kb, row).add(&mut kb, one_u);
+
+    let (iter, accs) = kb.for_range_accs(
+        zero_u, causal_end, 1,
+        &[zero_f, zero_f, zero_f, zero_f, neg_inf, zero_f],
+    );
+    let a0 = accs[0];
+    let a1 = accs[1];
+    let a2 = accs[2];
+    let a3 = accs[3];
+    let old_max = accs[4];
+    let old_sum = accs[5];
+
+    let kv_row_base = iter.mul(&mut kb, kv_stride).add(&mut kb, kv_h_offset);
+    let ko0 = kv_row_base.add(&mut kb, tid);
+    let ko1 = kv_row_base.add(&mut kb, c_32).add(&mut kb, tid);
+    let ko2 = kv_row_base.add(&mut kb, c_64).add(&mut kb, tid);
+    let ko3 = kv_row_base.add(&mut kb, c_96).add(&mut kb, tid);
+
+    let k0 = kb.load(k_ptr, ko0, all);
+    let k1 = kb.load(k_ptr, ko1, all);
+    let k2 = kb.load(k_ptr, ko2, all);
+    let k3 = kb.load(k_ptr, ko3, all);
+
+    let p0 = q0.mul(&mut kb, k0);
+    let p1 = q1.mul(&mut kb, k1);
+    let p2 = q2.mul(&mut kb, k2);
+    let p3 = q3.mul(&mut kb, k3);
+    let p01 = p0.add(&mut kb, p1);
+    let p23 = p2.add(&mut kb, p3);
+    let partial = p01.add(&mut kb, p23);
+    let dot = kb.wave_reduce_sum_val(partial);
+    let score = dot.mul(&mut kb, scale);
+
+    let new_max = old_max.max(&mut kb, score);
+    let diff_old = old_max.sub(&mut kb, new_max);
+    let corr = diff_old.exp(&mut kb);
+    let diff_score = score.sub(&mut kb, new_max);
+    let pexp = diff_score.exp(&mut kb);
+
+    let v0 = kb.load(v_ptr, ko0, all);
+    let v1 = kb.load(v_ptr, ko1, all);
+    let v2 = kb.load(v_ptr, ko2, all);
+    let v3 = kb.load(v_ptr, ko3, all);
+
+    let a0c = a0.mul(&mut kb, corr);
+    let a1c = a1.mul(&mut kb, corr);
+    let a2c = a2.mul(&mut kb, corr);
+    let a3c = a3.mul(&mut kb, corr);
+    let pv0 = pexp.mul(&mut kb, v0);
+    let pv1 = pexp.mul(&mut kb, v1);
+    let pv2 = pexp.mul(&mut kb, v2);
+    let pv3 = pexp.mul(&mut kb, v3);
+    let na0 = a0c.add(&mut kb, pv0);
+    let na1 = a1c.add(&mut kb, pv1);
+    let na2 = a2c.add(&mut kb, pv2);
+    let na3 = a3c.add(&mut kb, pv3);
+    let old_sum_scaled = old_sum.mul(&mut kb, corr);
+    let new_sum = old_sum_scaled.add(&mut kb, pexp);
+
+    let res = kb.end_for_accs(iter, &[na0, na1, na2, na3, new_max, new_sum]);
+
+    let inv_sum = res[5].rcp(&mut kb);
+    let r0 = res[0].mul(&mut kb, inv_sum);
+    let r1 = res[1].mul(&mut kb, inv_sum);
+    let r2 = res[2].mul(&mut kb, inv_sum);
+    let r3 = res[3].mul(&mut kb, inv_sum);
+
+    let out_row = row.mul(&mut kb, q_stride);
+    let out_base = out_row.add(&mut kb, h_offset);
+    let oo0 = out_base.add(&mut kb, tid);
+    let oo1 = out_base.add(&mut kb, c_32).add(&mut kb, tid);
+    let oo2 = out_base.add(&mut kb, c_64).add(&mut kb, tid);
+    let oo3 = out_base.add(&mut kb, c_96).add(&mut kb, tid);
+
+    kb.store_bf16(out_ptr, oo0, r0, all);
+    kb.store_bf16(out_ptr, oo1, r1, all);
+    kb.store_bf16(out_ptr, oo2, r2, all);
+    kb.store_bf16(out_ptr, oo3, r3, all);
+
+    kb
+}
+
+#[cfg(test)]
+mod w32_kernel_tests {
+    use super::*;
+    #[test]
+    fn test_flash_attn_prefill_w32_bf16_compiles() {
+        let kb = build_flash_attn_prefill_w32_bf16(1);
+        let ck = kb.compile_via_ssa(crate::t0::ir::Target::GFX1100)
+            .expect("flash_attn_prefill_w32_bf16 compile");
+        assert!(!ck.elf.is_empty());
+        eprintln!("flash_attn_prefill_w32_bf16: {} bytes, wg={:?}, lds={}",
+            ck.elf.len(), ck.workgroup_size, ck.lds_size);
     }
 }

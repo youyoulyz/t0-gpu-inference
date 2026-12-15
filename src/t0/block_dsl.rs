@@ -239,6 +239,12 @@ pub enum BNode {
     /// Get the final result of accumulator loop after it exits
     ForAccResult { begin_node: usize },
 
+    // ── Multi-accumulator loop (carried variables) ──
+    ForAccsBegin { start: BVal, end: BVal, step: u32, init_accs: Vec<BVal> },
+    ForAccsPhi { begin_node: usize, idx: usize },
+    ForAccsEnd { begin_node: usize, new_accs: Vec<BVal> },
+    ForAccsResult { begin_node: usize, idx: usize },
+
     // ── WG 级归约（跨 wave，通过 LDS）──
     WgReduceAddF32(BVal),
     WgReduceMaxF32(BVal),
@@ -317,6 +323,10 @@ impl BNode {
             BNode::ForAccPhi { .. } => BType::F32,    // accumulator (current value)
             BNode::ForAccEnd { .. } => BType::U32,    // void
             BNode::ForAccResult { .. } => BType::F32, // final accumulator value
+            BNode::ForAccsBegin { .. } => BType::U32,
+            BNode::ForAccsPhi { .. } => BType::F32,
+            BNode::ForAccsEnd { .. } => BType::U32,
+            BNode::ForAccsResult { .. } => BType::F32,
             BNode::WgReduceAddF32(_) | BNode::WgReduceMaxF32(_) | BNode::WgReduceMinF32(_) => BType::F32,
             BNode::ZeroAcc => BType::F32x8,
             BNode::CvtPkBf16F32 { .. } => BType::U32, // bf16x2 packed in u32
@@ -952,6 +962,33 @@ impl BlockKernel {
             "end_for_acc: iter_var must come from for_range_acc");
         self.push(BNode::ForAccEnd { begin_node, new_acc });
         self.push(BNode::ForAccResult { begin_node })
+    }
+
+    /// For loop with multiple loop-carried accumulators.
+    /// Returns (iter_var, acc_vars). Close with `end_for_accs` to get results.
+    pub fn for_range_accs(
+        &mut self, start: BVal, end: BVal, step: u32, init_accs: &[BVal],
+    ) -> (BVal, Vec<BVal>) {
+        assert!(step > 0, "for_range_accs: step must be > 0");
+        let iter_var = self.push(BNode::ForAccsBegin {
+            start, end, step, init_accs: init_accs.to_vec(),
+        });
+        let begin_node = iter_var.0;
+        let accs = (0..init_accs.len())
+            .map(|idx| self.push(BNode::ForAccsPhi { begin_node, idx }))
+            .collect();
+        (iter_var, accs)
+    }
+
+    /// Close multi-accumulator loop; returns final values after the loop.
+    pub fn end_for_accs(&mut self, iter_var: BVal, new_accs: &[BVal]) -> Vec<BVal> {
+        let begin_node = iter_var.0;
+        assert!(matches!(self.nodes[begin_node], BNode::ForAccsBegin { .. }),
+            "end_for_accs: iter_var must come from for_range_accs");
+        self.push(BNode::ForAccsEnd { begin_node, new_accs: new_accs.to_vec() });
+        (0..new_accs.len())
+            .map(|idx| self.push(BNode::ForAccsResult { begin_node, idx }))
+            .collect()
     }
 
     // ── WMMA 操作 ──
