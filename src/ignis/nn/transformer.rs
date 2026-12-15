@@ -257,15 +257,35 @@ impl TransformerLayer {
         layer_idx: usize,
         kv_cache: &mut super::super::kv_cache::KvCache,
     ) -> Result<Tensor, String> {
+        // Prefill: batch all dispatches of this layer asynchronously and wait
+        // once at layer end. BufferPoolInner defers recycling dropped buffers
+        // until after the wait, keeping in-flight GPU buffers intact.
+        let use_defer = x.shape()[0] >= 1;
+        if use_defer {
+            self.runtime.begin_defer_sync();
+        }
+        let res = self.forward_inference_inner(x, pos, layer_idx, kv_cache);
+        if use_defer {
+            let end = self.runtime.end_defer_sync();
+            return match (res, end) {
+                (Ok(t), Ok(())) => Ok(t),
+                (Err(e), _) => Err(e),
+                (Ok(_), Err(e)) => Err(e),
+            };
+        }
+        res
+    }
+
+    fn forward_inference_inner(
+        &self,
+        x: &Tensor,
+        pos: usize,
+        layer_idx: usize,
+        kv_cache: &mut super::super::kv_cache::KvCache,
+    ) -> Result<Tensor, String> {
         let device = &self.runtime.device;
         let seq_len = x.shape()[0];
         let dbg = crate::t0_debug();
-
-        let use_defer = false && seq_len == 1;
-        if use_defer {
-            self.runtime.begin_defer_sync();
-            eprintln!("[L{}] defer_sync BEGIN", layer_idx);
-        }
 
         // === Attention sub-layer ===
         // For decode, fuse rmsnorm + f32→bf16 conversion to save 1 dispatch
@@ -276,9 +296,10 @@ impl TransformerLayer {
             if let Some(Some(wt)) = self.wqkv_bf16.get() {
                 let n_fused = self.q_dim + 2 * self.kv_dim;
                 // Fused: rmsnorm → bf16 (single dispatch, skips f32 output)
+                let m_pad = ops::bf16_matmul::m_pad_for(1, self.dim, n_fused);
                 let h_bf16 = ops::rmsnorm::rmsnorm_to_bf16(
                     x, &self.attn_norm_gamma, 1, self.dim,
-                    attn_pad_k as usize, 16, &self.runtime,
+                    attn_pad_k as usize, m_pad, &self.runtime,
                 )?;
                 let qkv = ops::bf16_matmul::matmul_with_bf16_x(
                     &h_bf16, wt, 1, self.dim, n_fused, &self.runtime,
@@ -297,6 +318,21 @@ impl TransformerLayer {
                 let h = ops::rmsnorm::rmsnorm(x, &self.attn_norm_gamma, device)?;
                 (self.wq.forward(&h)?, self.wk.forward(&h)?, self.wv.forward(&h)?, None, Some(h))
             }
+        } else if let Some(wt) = self.wqkv_bf16.get().and_then(|o| o.as_ref()) {
+            // Prefill: fused RMSNorm→bf16 + single QKV GEMM + split.
+            let n_fused = self.q_dim + 2 * self.kv_dim;
+            let m_pad = ops::bf16_matmul::m_pad_for(seq_len, self.dim, n_fused);
+            let h_bf16 = ops::rmsnorm::rmsnorm_to_bf16(
+                x, &self.attn_norm_gamma, seq_len, self.dim,
+                self.dim, m_pad, &self.runtime,
+            )?;
+            let qkv = ops::bf16_matmul::matmul_with_bf16_x(
+                &h_bf16, wt, seq_len, self.dim, n_fused, &self.runtime,
+            )?;
+            let (q, k, v) = ops::prefill::split_qkv(
+                &qkv, seq_len, self.q_dim, self.kv_dim, &self.runtime,
+            )?;
+            (q, k, v, Some(qkv), None)
         } else {
             let h = ops::rmsnorm::rmsnorm(x, &self.attn_norm_gamma, device)?;
             (self.wq.forward(&h)?, self.wk.forward(&h)?, self.wv.forward(&h)?, None, Some(h))
@@ -327,29 +363,31 @@ impl TransformerLayer {
                 vd[last_v+4], vd[last_v+5], vd[last_v+6], vd[last_v+7]);
         }
 
-        // QK-norm: per-head RMSNorm on Q and K
-        let q = ops::qk_norm::qk_norm(&q, &self.q_norm_gamma, self.n_heads, self.d_head, &self.runtime)?;
-        let k = ops::qk_norm::qk_norm(&k, &self.k_norm_gamma, self.n_kv_heads, self.d_head, &self.runtime)?;
-        if dbg && layer_idx == 0 {
-            let qn = q.to_f32_vec();
-            let kn = k.to_f32_vec();
-            let last_q = (seq_len - 1) * self.q_dim;
-            let last_k = (seq_len - 1) * self.kv_dim;
-            eprintln!("  [L0] Q_after_qknorm[:8]: {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}",
-                qn[last_q], qn[last_q+1], qn[last_q+2], qn[last_q+3],
-                qn[last_q+4], qn[last_q+5], qn[last_q+6], qn[last_q+7]);
-            eprintln!("  [L0] K_after_qknorm[:8]: {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}",
-                kn[last_k], kn[last_k+1], kn[last_k+2], kn[last_k+3],
-                kn[last_k+4], kn[last_k+5], kn[last_k+6], kn[last_k+7]);
-        }
-
-        // RoPE: reshape to [seq*n_heads, head_dim], apply per-head, reshape back
-        let q_2d = q.reshape(&[seq_len * self.n_heads, self.d_head]);
-        let k_2d = k.reshape(&[seq_len * self.n_kv_heads, self.d_head]);
-        let q_2d = ops::rope::rope_forward(&q_2d, pos, self.rope_theta, self.n_heads, &self.runtime)?;
-        let k_2d = ops::rope::rope_forward(&k_2d, pos, self.rope_theta, self.n_kv_heads, &self.runtime)?;
-        let q = q_2d.reshape(&[seq_len, self.q_dim]);
-        let k = k_2d.reshape(&[seq_len, self.kv_dim]);
+        // QK-norm + RoPE. Fast path: fused one-wave kernel with cached cos/sin
+        // table (head_dim=128, f32 gammas). Fallback: separate ops.
+        let fused_qk_rope = self.d_head == 128
+            && self.q_norm_gamma.dtype() == super::super::tensor::DType::F32
+            && self.k_norm_gamma.dtype() == super::super::tensor::DType::F32
+            && pos + seq_len <= ops::rope::ROPE_TABLE_MAX_POS;
+        let (q, k) = if fused_qk_rope {
+            let q = ops::rope::qk_norm_rope_forward(
+                &q, &self.q_norm_gamma, self.n_heads, self.d_head,
+                pos, self.rope_theta, &self.runtime,
+            )?;
+            let k = ops::rope::qk_norm_rope_forward(
+                &k, &self.k_norm_gamma, self.n_kv_heads, self.d_head,
+                pos, self.rope_theta, &self.runtime,
+            )?;
+            (q, k)
+        } else {
+            let q = ops::qk_norm::qk_norm(&q, &self.q_norm_gamma, self.n_heads, self.d_head, &self.runtime)?;
+            let k = ops::qk_norm::qk_norm(&k, &self.k_norm_gamma, self.n_kv_heads, self.d_head, &self.runtime)?;
+            let q_2d = q.reshape(&[seq_len * self.n_heads, self.d_head]);
+            let k_2d = k.reshape(&[seq_len * self.n_kv_heads, self.d_head]);
+            let q_2d = ops::rope::rope_forward(&q_2d, pos, self.rope_theta, self.n_heads, &self.runtime)?;
+            let k_2d = ops::rope::rope_forward(&k_2d, pos, self.rope_theta, self.n_kv_heads, &self.runtime)?;
+            (q_2d.reshape(&[seq_len, self.q_dim]), k_2d.reshape(&[seq_len, self.kv_dim]))
+        };
         if dbg && layer_idx == 0 {
             let qd = q.to_f32_vec();
             let kd = k.to_f32_vec();
@@ -377,7 +415,9 @@ impl TransformerLayer {
         if seq_len == 1 {
             kv_cache.append_at_pos(&self.runtime, layer_idx, write_pos, &k_3d, &v_3d)?;
         } else {
-            kv_cache.append_many(&self.runtime, layer_idx, &k_3d, &v_3d)?;
+            // Async copy ordered before flash attention by AQL queue barriers;
+            // no per-layer synchronize() needed.
+            kv_cache.append_many_async(&self.runtime, layer_idx, &k_3d, &v_3d)?;
         }
 
         let kv_len = write_pos + seq_len;
@@ -390,10 +430,11 @@ impl TransformerLayer {
         // Attention — flash for decode, flash prefill for prefill.
         // For decode, output bf16 directly to skip f32→bf16 conversion in Wo matmul.
         let proj_out = if seq_len == 1 {
+            let m_pad_wo = ops::bf16_matmul::m_pad_for(1, self.q_dim, self.dim);
             let attn_bf16 = ops::attention::flash_attention_decode_to_bf16(
                 &q, &k_cache, &v_cache,
                 self.n_heads, self.n_kv_heads, self.d_head,
-                16, // m_pad for tile_16x64_k16
+                m_pad_wo,
                 &self.runtime,
             )?;
             // Wo projection with bf16 X input (saves f32→bf16 dispatch)
@@ -408,26 +449,40 @@ impl TransformerLayer {
                 self.wo.forward(&attn_f32)?
             }
         } else {
-            let attn_out = ops::attention::flash_attention_prefill(
+            // Prefill: flash attention writes bf16 directly for Wo matmul.
+            let m_pad = ops::bf16_matmul::m_pad_for(seq_len, self.q_dim, self.dim);
+            let attn_bf16 = ops::attention::flash_attention_prefill_to_bf16(
                 &q, &k_cache, &v_cache,
                 self.n_heads, self.n_kv_heads, self.d_head,
-                write_pos,
-                &self.runtime,
+                write_pos, m_pad, &self.runtime,
             )?;
-            self.wo.forward(&attn_out)?
+            match self.wo.get_cached_wt_bf16() {
+                Some(wo_wt) => ops::bf16_matmul::matmul_with_bf16_x(
+                    &attn_bf16, wo_wt, seq_len, self.q_dim, self.dim, &self.runtime,
+                )?,
+                None => {
+                    let attn_out = ops::attention::flash_attention_prefill(
+                        &q, &k_cache, &v_cache,
+                        self.n_heads, self.n_kv_heads, self.d_head,
+                        write_pos, &self.runtime,
+                    )?;
+                    self.wo.forward(&attn_out)?
+                }
+            }
         };
         let x2 = ops::add::add(x, &proj_out, device)?;
 
         // === FFN sub-layer ===
         let ffn_pad_k = (self.dim as u32 + 15) / 16 * 16;
 
-        let (gate, up, _gu_holder) = if seq_len == 1 {
-            if let Some(Some(wt)) = self.wgu_bf16.get() {
+        let ffn_out = if seq_len == 1 {
+            let (gate, up, _gu_holder) = if let Some(Some(wt)) = self.wgu_bf16.get() {
                 let n_fused = 2 * self.ffn_dim;
                 // Fused: rmsnorm → bf16 (single dispatch, skips f32 output)
+                let m_pad_gu = ops::bf16_matmul::m_pad_for(1, self.dim, n_fused);
                 let h2_bf16 = ops::rmsnorm::rmsnorm_to_bf16(
                     &x2, &self.ffn_norm_gamma, 1, self.dim,
-                    ffn_pad_k as usize, 16, &self.runtime,
+                    ffn_pad_k as usize, m_pad_gu, &self.runtime,
                 )?;
                 let gu = ops::bf16_matmul::matmul_with_bf16_x(
                     &h2_bf16, wt, 1, self.dim, n_fused, &self.runtime,
@@ -441,16 +496,11 @@ impl TransformerLayer {
             } else {
                 let h2 = ops::rmsnorm::rmsnorm(&x2, &self.ffn_norm_gamma, device)?;
                 (self.w_gate.forward(&h2)?, self.w_up.forward(&h2)?, None)
-            }
-        } else {
-            let h2 = ops::rmsnorm::rmsnorm(&x2, &self.ffn_norm_gamma, device)?;
-            (self.w_gate.forward(&h2)?, self.w_up.forward(&h2)?, None)
-        };
-
-        // For decode, fuse silu→bf16 to save downstream W_down matmul's f32→bf16 dispatch
-        let ffn_out = if seq_len == 1 {
+            };
+            // For decode, fuse silu→bf16 to save downstream W_down matmul's f32→bf16 dispatch
             if let Some(wt) = self.w_down.get_cached_wt_bf16() {
-                let silu_bf16 = ops::silu::silu_gate_to_bf16(&gate, &up, 16)?;
+                let m_pad_down = ops::bf16_matmul::m_pad_for(1, self.ffn_dim, self.dim);
+                let silu_bf16 = ops::silu::silu_gate_to_bf16(&gate, &up, m_pad_down)?;
                 ops::bf16_matmul::matmul_with_bf16_x(
                     &silu_bf16, wt, 1, self.ffn_dim, self.dim, &self.runtime,
                 )?
@@ -458,17 +508,42 @@ impl TransformerLayer {
                 let silu_out = ops::silu::silu_gate(&gate, &up, device)?;
                 self.w_down.forward(&silu_out)?
             }
+        } else if let Some(gu_wt) = self.wgu_bf16.get().and_then(|o| o.as_ref()) {
+            // Prefill: fused rmsnorm→bf16 + fused gate/up GEMM + strided silu→bf16 + down.
+            let n_fused = 2 * self.ffn_dim;
+            let m_pad_gu = ops::bf16_matmul::m_pad_for(seq_len, self.dim, n_fused);
+            let m_pad_down = ops::bf16_matmul::m_pad_for(seq_len, self.ffn_dim, self.dim);
+            let h2_bf16 = ops::rmsnorm::rmsnorm_to_bf16(
+                &x2, &self.ffn_norm_gamma, seq_len, self.dim,
+                self.dim, m_pad_gu, &self.runtime,
+            )?;
+            let gu = ops::bf16_matmul::matmul_with_bf16_x(
+                &h2_bf16, gu_wt, seq_len, self.dim, n_fused, &self.runtime,
+            )?;
+            let silu_bf16 = ops::silu::silu_gate_fused_to_bf16(
+                &gu, seq_len, self.ffn_dim, m_pad_down,
+            )?;
+            match self.w_down.get_cached_wt_bf16() {
+                Some(wt) => ops::bf16_matmul::matmul_with_bf16_x(
+                    &silu_bf16, wt, seq_len, self.ffn_dim, self.dim, &self.runtime,
+                )?,
+                None => {
+                    let h2 = ops::rmsnorm::rmsnorm(&x2, &self.ffn_norm_gamma, device)?;
+                    let gate = self.w_gate.forward(&h2)?;
+                    let up = self.w_up.forward(&h2)?;
+                    let silu_out = ops::silu::silu_gate(&gate, &up, device)?;
+                    self.w_down.forward(&silu_out)?
+                }
+            }
         } else {
+            let h2 = ops::rmsnorm::rmsnorm(&x2, &self.ffn_norm_gamma, device)?;
+            let gate = self.w_gate.forward(&h2)?;
+            let up = self.w_up.forward(&h2)?;
             let silu_out = ops::silu::silu_gate(&gate, &up, device)?;
             self.w_down.forward(&silu_out)?
         };
 
         let result = ops::add::add(&x2, &ffn_out, device)?;
-        if use_defer {
-            eprintln!("[L{}] defer_sync END (waiting...)", layer_idx);
-            self.runtime.end_defer_sync()?;
-            eprintln!("[L{}] defer_sync DONE", layer_idx);
-        }
         Ok(result)
     }
 }

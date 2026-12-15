@@ -362,6 +362,44 @@ impl KvCache {
         runtime.synchronize()
     }
 
+    /// Async variant of `append_many`: submits the fused K+V copy without
+    /// waiting. Correctness relies on AQL dispatch ordering (barrier=1): the
+    /// next kernel dispatch on the same queue (flash attention) observes the
+    /// completed copy. Used by prefill inside a defer_sync epoch.
+    pub fn append_many_async(
+        &self,
+        runtime: &Arc<GpuRuntime>,
+        layer: usize,
+        keys: &Tensor,
+        values: &Tensor,
+    ) -> Result<(), String> {
+        let pos = self.position.load(Ordering::Acquire) as usize;
+        let seq_len = keys.shape()[0];
+
+        assert!(keys.shape().len() == 3, "keys must be 3D: [seq_len, kv_heads, head_dim]");
+        assert!(values.shape().len() == 3, "values must be 3D: [seq_len, kv_heads, head_dim]");
+        assert_eq!(keys.shape()[1], self.config.num_kv_heads,
+            "keys kv_heads {} != config {}", keys.shape()[1], self.config.num_kv_heads);
+        assert_eq!(keys.shape()[2], self.config.head_dim,
+            "keys head_dim {} != config {}", keys.shape()[2], self.config.head_dim);
+        assert_eq!(keys.shape(), values.shape(), "keys and values shape mismatch");
+        assert!(pos + seq_len <= self.config.max_seq_len,
+            "KV cache overflow: pos={} + seq_len={} > max_seq_len={}",
+            pos, seq_len, self.config.max_seq_len);
+
+        let head_elements = self.config.num_kv_heads * self.config.head_dim;
+        let head_bytes = head_elements * 4;
+        let tokens_bytes = seq_len * head_bytes;
+
+        let keys_addr = keys.gpu_addr();
+        let values_addr = values.gpu_addr();
+        let k_dst = self.buf.gpu_addr() + self.k_offset(layer, pos) as u64;
+        let v_dst = self.buf.gpu_addr() + self.v_offset(layer, pos) as u64;
+
+        gpu_memcpy_kv_async(runtime, keys_addr, values_addr, k_dst, v_dst, tokens_bytes)?;
+        Ok(())
+    }
+
     /// Batch append: submit K+V copies for all layers async, then wait once.
     ///
     /// This is the optimal prefill path: N layer copies are submitted as async

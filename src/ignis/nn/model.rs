@@ -160,7 +160,8 @@ impl LanguageModel {
         let seq_len = ids.len();
         let dbg = crate::t0_debug();
 
-        let mut h = self.embedding.forward_cpu(ids)?;
+        // Prefill: batched GPU embedding gather (avoids full-table D2H copy).
+        let mut h = self.embedding.forward_gpu(ids)?;
         if dbg {
             let d = h.to_f32_vec();
             let n: f32 = d.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -190,21 +191,45 @@ impl LanguageModel {
 
         kv_cache.advance_by(seq_len);
 
-        h = ops::rmsnorm::rmsnorm(&h, &self.final_norm_gamma, device)?;
-
-        if dbg {
-            let full = h.to_f32_vec();
-            let n: f32 = full.iter().map(|x| x * x).sum::<f32>().sqrt();
-            let last_s = (seq_len - 1) * self.config.hidden_size;
-            let last_norm: f32 = full[last_s..last_s+self.config.hidden_size].iter().map(|x| x*x).sum::<f32>().sqrt();
-            eprintln!("[Prefill] final_hidden: total={:.4} last_tok={:.4}", n, last_norm);
-        }
-
         let hidden = self.config.hidden_size;
         let last_addr = h.gpu_addr() + ((seq_len - 1) * hidden * 4) as u64;
         let last_hidden = Tensor::from_gpu_addr(last_addr, &self.runtime, &[1, hidden], "last_hidden");
 
-        let logits = self.lm_head.forward(&last_hidden)?;
+        let logits = if dbg {
+            let h_norm = ops::rmsnorm::rmsnorm(&h, &self.final_norm_gamma, device)?;
+            let full = h_norm.to_f32_vec();
+            let n: f32 = full.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let last_s = (seq_len - 1) * self.config.hidden_size;
+            let last_norm: f32 = full[last_s..last_s+self.config.hidden_size].iter().map(|x| x*x).sum::<f32>().sqrt();
+            eprintln!("[Prefill] final_hidden: total={:.4} last_tok={:.4}", n, last_norm);
+            let last_norm_addr = h_norm.gpu_addr() + ((seq_len - 1) * hidden * 4) as u64;
+            let lh = Tensor::from_gpu_addr(last_norm_addr, &self.runtime, &[1, hidden], "last_hidden");
+            if let Some(lm_wt) = self.lm_head.get_cached_wt_bf16() {
+                let m_pad = ops::bf16_matmul::m_pad_for(1, hidden, self.config.vocab_size);
+                let h_bf16 = ops::rmsnorm::rmsnorm_to_bf16(
+                    &lh, &self.final_norm_gamma, 1, hidden, hidden, m_pad, &self.runtime,
+                )?;
+                ops::bf16_matmul::matmul_with_bf16_x(
+                    &h_bf16, lm_wt, 1, hidden, self.config.vocab_size, &self.runtime,
+                )?
+            } else {
+                self.lm_head.forward(&lh)?
+            }
+        } else if let Some(lm_wt) = self.lm_head.get_cached_wt_bf16() {
+            // Fast path: norm only the last token, fuse RMSNorm→bf16, and use
+            // the pre-converted bf16 lm_head weight (skips full-seq norm and
+            // the f32→bf16 conversion dispatch).
+            let m_pad = ops::bf16_matmul::m_pad_for(1, hidden, self.config.vocab_size);
+            let h_bf16 = ops::rmsnorm::rmsnorm_to_bf16(
+                &last_hidden, &self.final_norm_gamma, 1, hidden, hidden, m_pad, &self.runtime,
+            )?;
+            ops::bf16_matmul::matmul_with_bf16_x(
+                &h_bf16, lm_wt, 1, hidden, self.config.vocab_size, &self.runtime,
+            )?
+        } else {
+            let h_last = ops::rmsnorm::rmsnorm(&last_hidden, &self.final_norm_gamma, device)?;
+            self.lm_head.forward(&h_last)?
+        };
 
         if dbg {
             let logits_data = logits.to_f32_vec();
