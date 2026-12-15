@@ -359,3 +359,56 @@ mod tests {
         eprintln!("✓ Embedding forward GPU: {}×{}, max_err={:.2e}", num_tokens, dim, max_err);
     }
 }
+
+/// Build batched BF16 embedding gather kernel for prefill (seq_len > 1).
+///
+/// Kernarg layout: [table:u64, ids:u64, out:u64, dim:u32]
+/// Grid: (seq_len * WG_SIZE, 1, 1) — one WG per token
+///
+/// Reads token id from ids[program_id(0)] on GPU, writes f32 rows.
+pub fn build_embedding_gather_bf16_batch() -> BlockKernel {
+    let mut kb = BlockKernel::new("emb_gather_bf16_batch", WG_SIZE);
+
+    let table_ptr = kb.arg_ptr("table");
+    let ids_ptr = kb.arg_ptr("ids");
+    let output_ptr = kb.arg_ptr("out");
+    let dim = kb.arg_u32("dim");
+
+    let tid = kb.arange(0, WG_SIZE);
+    let pid = kb.program_id(0);
+    let zero = kb.const_u32(0);
+    let max_u = kb.const_u32(u32::MAX);
+
+    // Force pid into VGPR (avoid scalar program_id index path).
+    let pid_v = pid.add(&mut kb, tid).sub(&mut kb, tid);
+    let id_mask = pid_v.lt(&mut kb, max_u);
+    let word_idx = kb.load_u32(ids_ptr, pid_v, id_mask);
+
+    let table_row = word_idx.mul(&mut kb, dim);
+    let out_row = pid_v.mul(&mut kb, dim);
+
+    let iter = kb.for_range(zero, dim, WG_SIZE);
+    {
+        let col = iter.add(&mut kb, tid);
+        let mask = col.lt(&mut kb, dim);
+        let src_offset = table_row.add(&mut kb, col);
+        let dst_offset = out_row.add(&mut kb, col);
+        let val = kb.load_bf16(table_ptr, src_offset, mask);
+        kb.store(output_ptr, dst_offset, val, mask);
+    }
+    kb.end_for(iter);
+
+    kb
+}
+
+#[cfg(test)]
+mod batch_kernel_tests {
+    use super::*;
+    #[test]
+    fn test_embedding_gather_bf16_batch_compiles() {
+        let kb = build_embedding_gather_bf16_batch();
+        let ck = kb.compile_via_ssa(Target::GFX1100).expect("batch embedding gather compile");
+        assert!(!ck.elf.is_empty());
+        eprintln!("batch embedding gather: {} bytes, wg={:?}, lds={}", ck.elf.len(), ck.workgroup_size, ck.lds_size);
+    }
+}

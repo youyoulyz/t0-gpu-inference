@@ -88,7 +88,30 @@ impl Embedding {
             let out_arc = std::sync::Arc::new(out_buf);
             Ok(Tensor::from_buffer(out_arc, &self.runtime, &[1, self.dim], super::super::tensor::DType::F32, "emb_out"))
         } else {
-            self.forward_cpu(ids)
+            // Prefill: batched GPU gather (one workgroup per token), reading
+            // token ids from a GPU buffer. Avoids CPU fallback's full-table
+            // D2H copy (which costs ~30s at host-read BAR speeds).
+            let seq_len = ids.len();
+            let out_buf = self.runtime.alloc_f32_uninit(seq_len * self.dim)?;
+
+            let ids_bytes: Vec<u8> = ids.iter().flat_map(|&id| id.to_le_bytes()).collect();
+            let ids_buf = self.runtime.device.alloc_vram(seq_len * 4)?;
+            ids_buf.write(&ids_bytes);
+
+            let kernel = self.runtime.ensure_kernel_blockdsl("emb_gather_bf16_batch", || {
+                crate::t0::embedding_kernels::build_embedding_gather_bf16_batch()
+            })?;
+
+            let ka = crate::kernargs![
+                self.weight.gpu_addr() => u64,
+                ids_buf.gpu_addr() => u64,
+                out_buf.gpu_addr() => u64,
+                self.dim as u32 => u32
+            ];
+            self.runtime.dispatch(&kernel, [seq_len as u32 * 256, 1, 1], &ka)?;
+
+            let out_arc = std::sync::Arc::new(out_buf);
+            Ok(Tensor::from_buffer(out_arc, &self.runtime, &[seq_len, self.dim], super::super::tensor::DType::F32, "emb_out"))
         }
     }
 
