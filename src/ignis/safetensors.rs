@@ -360,253 +360,242 @@ pub fn load_qwen3_into_model(
     paths: &[impl AsRef<std::path::Path>],
     model: &mut crate::ignis::nn::model::LanguageModel,
 ) -> Result<(), String> {
-    use crate::ignis::tensor::{Tensor, DType};
+    use crate::ignis::tensor::Tensor;
     use std::sync::Arc;
 
-    // Load all tensors from all files
-    let mut all_tensors = std::collections::HashMap::new();
+    // Load all safetensors files into CPU memory ONCE. All weight
+    // conversions/transposes happen on CPU bytes and upload in one fast
+    // memcpy pass. (Reading GPU buffers from host is ~10 MB/s on this
+    // machine due to uncached BAR mapping, which previously made model
+    // load take ~3 minutes.)
+    let _t_all = std::time::Instant::now();
+    let mut files: Vec<SafetensorsFile> = Vec::new();
     for path in paths {
-        let raw_map = load_safetensors_bf16(runtime, path)?;
-        for (name, (shape, buf)) in raw_map {
-            let tensor = crate::ignis::tensor::Tensor::from_buffer(buf, runtime, &shape, crate::ignis::tensor::DType::BF16, &name);
-            all_tensors.insert(name, tensor);
+        files.push(SafetensorsFile::load(path)?);
+    }
+    let mut lookup: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    for (fi, f) in files.iter().enumerate() {
+        for (ti, t) in f.tensors.iter().enumerate() {
+            lookup.insert(t.name.clone(), (fi, ti));
         }
     }
+    let find = |name: &str| -> Option<(&[u8], &[usize])> {
+        let &(fi, ti) = lookup.get(name)?;
+        let f = &files[fi];
+        let t = &f.tensors[ti];
+        if t.dtype != "BF16" {
+            return None;
+        }
+        let bytes = f.get_tensor_bytes(t).ok()?;
+        Some((bytes, t.shape.as_slice()))
+    };
+    let find_required = |name: &str| -> Result<(&[u8], &[usize]), String> {
+        find(name).ok_or_else(|| format!("missing or non-BF16 tensor {}", name))
+    };
 
-    eprintln!("[Safetensors] Loaded {} tensors, assigning to model...", all_tensors.len());
+    // Helpers ---------------------------------------------------------------
+    fn bf16_bytes_to_f32_vec(raw: &[u8]) -> Vec<f32> {
+        let n = raw.len() / 2;
+        let mut out = vec![0f32; n];
+        for i in 0..n {
+            let bits = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            out[i] = f32::from_bits((bits as u32) << 16);
+        }
+        out
+    }
 
-    fn bf16_to_f32_tensor(
-        t: &crate::ignis::tensor::Tensor,
-        runtime: &std::sync::Arc<crate::ignis::gpu_context::GpuRuntime>,
+    // Transpose HF weight [M, N] bf16 bytes → f32 [N, M] and upload.
+    fn transpose_bf16_cpu(
+        raw: &[u8],
+        m: usize,
+        n: usize,
+        runtime: &Arc<crate::ignis::gpu_context::GpuRuntime>,
     ) -> crate::ignis::tensor::Tensor {
-        if t.dtype() == crate::ignis::tensor::DType::F32 {
-            return t.clone();
-        }
-        let data = t.to_f32_vec();
-        let buf = runtime.upload_f32(&data).expect("bf16_to_f32 upload");
-        crate::ignis::tensor::Tensor::from_buffer(
-            std::sync::Arc::new(buf), runtime, t.shape(),
-            crate::ignis::tensor::DType::F32, "gamma_f32",
-        )
-    }
-
-    // Helper: transpose a 2D bf16 tensor [M, N] → [N, M] as f32
-    // Reads bf16 bytes, converts to f32 during transpose, uploads as f32.
-    fn transpose_bf16(t: &crate::ignis::tensor::Tensor, runtime: &std::sync::Arc<crate::ignis::gpu_context::GpuRuntime>) -> crate::ignis::tensor::Tensor {
-        let shape = t.shape();
-        assert_eq!(shape.len(), 2, "transpose_bf16: expected 2D");
-        let m = shape[0];
-        let n = shape[1];
-
-        // Read raw bf16 bytes from GPU
-        let _ = runtime.wait_idle();
-        let bf16_bytes = m * n * 2;
-        let mut raw = vec![0u8; bf16_bytes];
-        t.buffer().read(&mut raw);
-
-        // Convert bf16→f32 while transposing: raw[i*n+j] → out[j*m+i]
+        assert_eq!(raw.len(), m * n * 2, "transpose_bf16_cpu: size mismatch");
         let mut out = vec![0f32; m * n];
         for i in 0..m {
+            let row = &raw[i * n * 2..(i + 1) * n * 2];
             for j in 0..n {
-                let idx = i * n + j;
-                let bits = u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]]);
-                let val = f32::from_bits((bits as u32) << 16);
-                out[j * m + i] = val;
+                let bits = u16::from_le_bytes([row[j * 2], row[j * 2 + 1]]);
+                out[j * m + i] = f32::from_bits((bits as u32) << 16);
             }
         }
-
-        // Upload transposed f32 data
         let buf = runtime.upload_f32(&out).expect("transpose upload");
-        crate::ignis::tensor::Tensor::from_buffer(
-            std::sync::Arc::new(buf), runtime, &[n, m],
-            crate::ignis::tensor::DType::F32, "transposed"
+        Tensor::from_buffer(
+            Arc::new(buf), runtime, &[n, m],
+            crate::ignis::tensor::DType::F32, "transposed",
         )
     }
 
-    // Assign embedding weights
-    if let Some(embed_weight) = all_tensors.get("model.embed_tokens.weight") {
-        model.embedding.weight = embed_weight.clone();
-        eprintln!("[Safetensors] Assigned model.embed_tokens.weight");
-    } else {
-        return Err("missing model.embed_tokens.weight".to_string());
+    fn upload_f32_vec(
+        raw: &[u8],
+        runtime: &Arc<crate::ignis::gpu_context::GpuRuntime>,
+        shape: &[usize],
+        label: &str,
+    ) -> crate::ignis::tensor::Tensor {
+        let data = bf16_bytes_to_f32_vec(raw);
+        let buf = runtime.upload_f32(&data).expect("f32 upload");
+        Tensor::from_buffer(
+            Arc::new(buf), runtime, shape,
+            crate::ignis::tensor::DType::F32, label,
+        )
     }
 
-    // Assign layer weights — fast path: keep bf16, pad directly, skip f32 intermediate
+    // Upload HF [N, K] bf16 bytes as padded bf16 GEMM weight [N_pad, K_pad].
+    fn upload_padded_bf16(
+        raw: &[u8],
+        n: usize,
+        k: usize,
+        runtime: &Arc<crate::ignis::gpu_context::GpuRuntime>,
+    ) -> Result<crate::kfd::GpuBuffer, String> {
+        let tile_n = 64usize;
+        let tile_k = 16usize;
+        let n_pad = (n + tile_n - 1) / tile_n * tile_n;
+        let k_pad = (k + tile_k - 1) / tile_k * tile_k;
+        let dst_bytes = n_pad * k_pad * 2;
+        let dst = runtime.device.alloc_vram(dst_bytes)?;
+        if n_pad == n && k_pad == k {
+            // Most dims (1024/2048/3072/4096/6144/151936) need no padding.
+            dst.write_bytes(0, raw);
+        } else {
+            let mut padded = vec![0u8; dst_bytes];
+            let row_bytes = k * 2;
+            for row in 0..n {
+                let src_off = row * row_bytes;
+                let dst_off = row * k_pad * 2;
+                padded[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&raw[src_off..src_off + row_bytes]);
+            }
+            dst.write_bytes(0, &padded);
+        }
+        Ok(dst)
+    }
+
+    // Assign embedding weights (upload raw bf16 table only, no f32 copy)
+    {
+        let (embed_raw, embed_shape) = find_required("model.embed_tokens.weight")?;
+        let shape = embed_shape.to_vec();
+        let buf = runtime.device.alloc_vram(embed_raw.len())?;
+        buf.write_bytes(0, embed_raw);
+        model.embedding.weight = Tensor::from_buffer(
+            Arc::new(buf), runtime, &shape,
+            crate::ignis::tensor::DType::BF16, "model.embed_tokens.weight",
+        );
+        eprintln!("[Safetensors] Assigned model.embed_tokens.weight");
+    }
+
+    // Assign layer weights
     for (layer_idx, layer) in model.layers.iter_mut().enumerate() {
         let prefix = format!("model.layers.{}", layer_idx);
 
-        // Helper: load bf16 weight, pre-compute padded bf16, set f32 weight + cache
         fn assign_weight_fast(
             layer_linear: &mut crate::ignis::nn::linear::Linear,
-            bf16_tensor: &crate::ignis::tensor::Tensor,
-            runtime: &std::sync::Arc<crate::ignis::gpu_context::GpuRuntime>,
-        ) -> Result<(), String> {
-            // bf16_tensor is [N, K] bf16 from safetensors (HF format: [out, in])
-            // We need: f32 weight [K, N] for backward/other uses
-            //          bf16 padded [N_pad, K_pad] for GEMM
-            let shape = bf16_tensor.shape();
+            raw: &[u8],
+            shape: &[usize],
+            runtime: &Arc<crate::ignis::gpu_context::GpuRuntime>,
+        ) {
             let n = shape[0]; // out_features
             let k = shape[1]; // in_features
-
-            // Convert bf16→f32 for the weight tensor (needed for non-GEMM paths)
-            layer_linear.weight = transpose_bf16(bf16_tensor, runtime);
-
-            // Note: bf16 weight cache is computed lazily in Linear::forward()
-            // via precompute_wt_bf16 (which correctly transposes [K,N]→[N,K]).
-            // precompute_wt_bf16_from_raw was removed because it doesn't transpose,
-            // causing incorrect GEMM results.
-            Ok(())
+            layer_linear.weight = transpose_bf16_cpu(raw, n, k, runtime);
         }
 
-        // Attention projections
-        if let Some(w) = all_tensors.get(&format!("{}.self_attn.q_proj.weight", prefix)) {
-            assign_weight_fast(&mut layer.wq, w, runtime)?;
-        }
-        if let Some(w) = all_tensors.get(&format!("{}.self_attn.k_proj.weight", prefix)) {
-            assign_weight_fast(&mut layer.wk, w, runtime)?;
-        }
-        if let Some(w) = all_tensors.get(&format!("{}.self_attn.v_proj.weight", prefix)) {
-            assign_weight_fast(&mut layer.wv, w, runtime)?;
-        }
-        if let Some(w) = all_tensors.get(&format!("{}.self_attn.o_proj.weight", prefix)) {
-            assign_weight_fast(&mut layer.wo, w, runtime)?;
-        }
-
-        // FFN projections
-        if let Some(w) = all_tensors.get(&format!("{}.mlp.gate_proj.weight", prefix)) {
-            assign_weight_fast(&mut layer.w_gate, w, runtime)?;
-        }
-        if let Some(w) = all_tensors.get(&format!("{}.mlp.up_proj.weight", prefix)) {
-            assign_weight_fast(&mut layer.w_up, w, runtime)?;
-        }
-        if let Some(w) = all_tensors.get(&format!("{}.mlp.down_proj.weight", prefix)) {
-            assign_weight_fast(&mut layer.w_down, w, runtime)?;
+        for (suffix, linear) in [
+            ("self_attn.q_proj.weight", &mut layer.wq as *mut _),
+            ("self_attn.k_proj.weight", &mut layer.wk as *mut _),
+            ("self_attn.v_proj.weight", &mut layer.wv as *mut _),
+            ("self_attn.o_proj.weight", &mut layer.wo as *mut _),
+            ("mlp.gate_proj.weight", &mut layer.w_gate as *mut _),
+            ("mlp.up_proj.weight", &mut layer.w_up as *mut _),
+            ("mlp.down_proj.weight", &mut layer.w_down as *mut _),
+        ] {
+            let key = format!("{}.{}", prefix, suffix);
+            if let Some((raw, shape)) = find(&key) {
+                // SAFETY: each mutable pointer is distinct and used immediately.
+                let lin = unsafe { &mut *linear };
+                assign_weight_fast(lin, raw, shape, runtime);
+            }
         }
 
-        // RMSNorm gammas — pre-convert BF16→F32 at load time to avoid
-        // repeated GPU↔CPU conversions during inference (228 sync points/step)
-        if let Some(w) = all_tensors.get(&format!("{}.input_layernorm.weight", prefix)) {
-            layer.attn_norm_gamma = bf16_to_f32_tensor(w, runtime);
+        // RMSNorm gammas — f32 at load time
+        if let Some((raw, shape)) = find(&format!("{}.input_layernorm.weight", prefix)) {
+            layer.attn_norm_gamma = upload_f32_vec(raw, runtime, shape, "attn_norm_gamma");
         }
-        if let Some(w) = all_tensors.get(&format!("{}.post_attention_layernorm.weight", prefix)) {
-            layer.ffn_norm_gamma = bf16_to_f32_tensor(w, runtime);
+        if let Some((raw, shape)) = find(&format!("{}.post_attention_layernorm.weight", prefix)) {
+            layer.ffn_norm_gamma = upload_f32_vec(raw, runtime, shape, "ffn_norm_gamma");
         }
-
-        // QK-norm weights (Qwen3-specific) — also pre-convert
-        if let Some(w) = all_tensors.get(&format!("{}.self_attn.q_norm.weight", prefix)) {
-            layer.q_norm_gamma = bf16_to_f32_tensor(w, runtime);
+        if let Some((raw, shape)) = find(&format!("{}.self_attn.q_norm.weight", prefix)) {
+            layer.q_norm_gamma = upload_f32_vec(raw, runtime, shape, "q_norm_gamma");
         }
-        if let Some(w) = all_tensors.get(&format!("{}.self_attn.k_norm.weight", prefix)) {
-            layer.k_norm_gamma = bf16_to_f32_tensor(w, runtime);
+        if let Some((raw, shape)) = find(&format!("{}.self_attn.k_norm.weight", prefix)) {
+            layer.k_norm_gamma = upload_f32_vec(raw, runtime, shape, "k_norm_gamma");
         }
 
-        // Fused QKV: concatenate q/k/v bf16 weights [N,K] → [N_fused,K] and pad for GEMM
+        // Fused QKV bf16 weight
         {
-            let q_key = format!("{}.self_attn.q_proj.weight", prefix);
-            let k_key = format!("{}.self_attn.k_proj.weight", prefix);
-            let v_key = format!("{}.self_attn.v_proj.weight", prefix);
-            if let (Some(q_t), Some(k_t), Some(v_t)) =
-                (all_tensors.get(&q_key), all_tensors.get(&k_key), all_tensors.get(&v_key))
-            {
-                let q_shape = q_t.shape();
-                let k_shape = k_t.shape();
-                let q_n = q_shape[0];
-                let kv_n = k_shape[0];
-                let k_dim = q_shape[1];
-                let n_fused = q_n + 2 * kv_n;
-
-                let _ = runtime.wait_idle();
-                let row_bytes = k_dim * 2;
-
-                let mut q_raw = vec![0u8; q_n * row_bytes];
-                let mut k_raw = vec![0u8; kv_n * row_bytes];
-                let mut v_raw = vec![0u8; kv_n * row_bytes];
-                q_t.buffer().read(&mut q_raw);
-                k_t.buffer().read(&mut k_raw);
-                v_t.buffer().read(&mut v_raw);
-
-                let mut fused_raw = vec![0u8; n_fused * row_bytes];
-                fused_raw[..q_n * row_bytes].copy_from_slice(&q_raw);
-                fused_raw[q_n * row_bytes..(q_n + kv_n) * row_bytes].copy_from_slice(&k_raw);
-                fused_raw[(q_n + kv_n) * row_bytes..].copy_from_slice(&v_raw);
-
-                let fused_buf = runtime.device.alloc_vram(fused_raw.len())?;
-                fused_buf.write_bytes(0, &fused_raw);
-
-                let wt_bf16 = crate::ignis::ops::bf16_matmul::precompute_wt_bf16_from_raw(
-                    runtime, &fused_buf, n_fused, k_dim,
-                )?;
-                layer.set_wqkv_bf16(wt_bf16);
+            let q = find(&format!("{}.self_attn.q_proj.weight", prefix));
+            let k = find(&format!("{}.self_attn.k_proj.weight", prefix));
+            let v = find(&format!("{}.self_attn.v_proj.weight", prefix));
+            if let (Some((qr, qs)), Some((kr, ks)), Some((vr, _))) = (q, k, v) {
+                let k_dim = qs[1];
+                let n_fused = qs[0] + 2 * ks[0];
+                let mut fused = Vec::with_capacity(n_fused * k_dim * 2);
+                fused.extend_from_slice(qr);
+                fused.extend_from_slice(kr);
+                fused.extend_from_slice(vr);
+                let wt = upload_padded_bf16(&fused, n_fused, k_dim, runtime)?;
+                layer.set_wqkv_bf16(wt);
                 eprintln!("[Safetensors] L{}: fused QKV bf16 [{}] → [{}]", layer_idx, n_fused, k_dim);
             }
         }
 
-        // Fused Gate+Up: concatenate gate/up bf16 weights [N,K] → [N_fused,K] and pad for GEMM
+        // Fused Gate+Up bf16 weight
         {
-            let gate_key = format!("{}.mlp.gate_proj.weight", prefix);
-            let up_key = format!("{}.mlp.up_proj.weight", prefix);
-            if let (Some(gate_t), Some(up_t)) =
-                (all_tensors.get(&gate_key), all_tensors.get(&up_key))
-            {
-                let gate_shape = gate_t.shape();
-                let gate_n = gate_shape[0];
-                let k_dim = gate_shape[1];
-
-                let _ = runtime.wait_idle();
-                let row_bytes = k_dim * 2;
-
-                let mut gate_raw = vec![0u8; gate_n * row_bytes];
-                let mut up_raw = vec![0u8; gate_n * row_bytes];
-                gate_t.buffer().read(&mut gate_raw);
-                up_t.buffer().read(&mut up_raw);
-
-                let n_fused = 2 * gate_n;
-                let mut fused_raw = vec![0u8; n_fused * row_bytes];
-                fused_raw[..gate_n * row_bytes].copy_from_slice(&gate_raw);
-                fused_raw[gate_n * row_bytes..].copy_from_slice(&up_raw);
-
-                let fused_buf = runtime.device.alloc_vram(fused_raw.len())?;
-                fused_buf.write_bytes(0, &fused_raw);
-
-                let wt_bf16 = crate::ignis::ops::bf16_matmul::precompute_wt_bf16_from_raw(
-                    runtime, &fused_buf, n_fused, k_dim,
-                )?;
-                layer.set_wgu_bf16(wt_bf16);
+            let g = find(&format!("{}.mlp.gate_proj.weight", prefix));
+            let u = find(&format!("{}.mlp.up_proj.weight", prefix));
+            if let (Some((gr, gs)), Some((ur, _))) = (g, u) {
+                let k_dim = gs[1];
+                let n_fused = 2 * gs[0];
+                let mut fused = Vec::with_capacity(n_fused * k_dim * 2);
+                fused.extend_from_slice(gr);
+                fused.extend_from_slice(ur);
+                let wt = upload_padded_bf16(&fused, n_fused, k_dim, runtime)?;
+                layer.set_wgu_bf16(wt);
                 eprintln!("[Safetensors] L{}: fused Gate+Up bf16 [{}] → [{}]", layer_idx, n_fused, k_dim);
             }
         }
 
+        // Pre-build the remaining bf16 GEMM caches (wo, w_down) now so
+        // inference never triggers a lazy transpose/upload inside an async
+        // prefill epoch.
+        let _ = layer.wo.get_cached_wt_bf16();
+        let _ = layer.w_down.get_cached_wt_bf16();
+
         eprintln!("[Safetensors] Assigned layer {}", layer_idx);
     }
 
-    // Final norm — pre-convert BF16→F32
-    if let Some(w) = all_tensors.get("model.norm.weight") {
-        model.final_norm_gamma = bf16_to_f32_tensor(w, runtime);
+    // Final norm
+    if let Some((raw, shape)) = find("model.norm.weight") {
+        model.final_norm_gamma = upload_f32_vec(raw, runtime, shape, "final_norm_gamma");
         eprintln!("[Safetensors] Assigned model.norm.weight (f32)");
     }
 
-    // LM head — either weight-tied or transposed
+    // LM head
     if model.config.tie_word_embeddings {
-        // Weight tying: lm_head shares embedding weight (HF stores as [vocab, hidden],
-        // same as embedding — no transpose needed, matmul handles it)
         model.tie_lm_head();
-        // Pre-compute bf16 padded weight for lm_head (same as embedding.weight)
-        // Without this, lm_head.forward() triggers a GPU f32→bf16 conversion that hangs.
-        if let Some(embed_tensor) = all_tensors.get("model.embed_tokens.weight") {
-            let n = model.config.vocab_size;
-            let k = model.config.hidden_size;
-            let wt_bf16 = crate::ignis::ops::bf16_matmul::precompute_wt_bf16_from_raw(
-                runtime, embed_tensor.buffer(), n, k,
-            )?;
-            model.lm_head.set_cached_wt_bf16(wt_bf16);
-        }
+        let (embed_raw, embed_shape) = find_required("model.embed_tokens.weight")?;
+        let n = embed_shape[0];
+        let k = embed_shape[1];
+        let wt_bf16 = upload_padded_bf16(embed_raw, n, k, runtime)?;
+        model.lm_head.set_cached_wt_bf16(wt_bf16);
         eprintln!("[Safetensors] Tied lm_head.weight → embedding.weight (bf16 cached)");
-    } else if let Some(w) = all_tensors.get("lm_head.weight") {
-        // No tying: transpose from HF [vocab, hidden] to our [hidden, vocab]
-        model.lm_head.weight = transpose_bf16(w, runtime);
+    } else if let Some((raw, shape)) = find("lm_head.weight") {
+        model.lm_head.weight = transpose_bf16_cpu(raw, shape[0], shape[1], runtime);
         eprintln!("[Safetensors] Assigned lm_head.weight (transposed)");
     }
 
+    if std::env::var("T0_LOAD_TIMING").is_ok() {
+        eprintln!("[load-timing] total load: {:.2}s", _t_all.elapsed().as_secs_f64());
+    }
     eprintln!("[Safetensors] Model weight loading complete!");
     Ok(())
 }
