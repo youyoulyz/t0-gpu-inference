@@ -195,7 +195,7 @@ pub fn matmul_with_wt_bf16(
     crate::profile_scope!("matmul_wt_bf16");
     use crate::t0::gemm_gen::{self, GemmConfig};
 
-    let cfg = select_config(m);
+    let cfg = select_config_for(m, k, n);
     let m_pad = pad_tile(m, cfg.tile_m);
     let n_pad = pad_tile(n, cfg.tile_n);
 
@@ -208,8 +208,9 @@ pub fn matmul_with_wt_bf16(
         cfg.lds_total(),
     )?;
 
-    let y_buf = runtime.alloc_f32(m_pad * n_pad)?;
-    y_buf.zero();
+    // Output is fully overwritten by the GEMM grid (covers m_pad × n_pad);
+    // no CPU-side zeroing needed.
+    let y_buf = runtime.alloc_f32_uninit(m_pad * n_pad)?;
 
     let ka = gemm_gen::build_kernargs(
         x_bf16.gpu_addr(), wt_bf16.gpu_addr(), y_buf.gpu_addr(),
@@ -236,7 +237,7 @@ pub fn matmul_with_bf16_x(
     crate::profile_scope!("matmul_wt_bf16");
     use crate::t0::gemm_gen::{self, GemmConfig};
 
-    let cfg = select_config(m);
+    let cfg = select_config_for(m, k, n);
     let m_pad = pad_tile(m, cfg.tile_m);
     let n_pad = pad_tile(n, cfg.tile_n);
 
@@ -247,8 +248,9 @@ pub fn matmul_with_bf16_x(
         cfg.lds_total(),
     )?;
 
-    let y_buf = runtime.alloc_f32(m_pad * n_pad)?;
-    y_buf.zero();
+    // Output is fully overwritten by the GEMM grid (covers m_pad × n_pad);
+    // no CPU-side zeroing needed.
+    let y_buf = runtime.alloc_f32_uninit(m_pad * n_pad)?;
 
     let ka = gemm_gen::build_kernargs(
         x_bf16.gpu_addr(), wt_bf16.gpu_addr(), y_buf.gpu_addr(),
@@ -288,13 +290,35 @@ pub fn gemm_f32_raw(
 #[cfg(feature = "rocm")]
 fn select_config(m: usize) -> crate::t0::gemm_gen::GemmConfig {
     use crate::t0::gemm_gen::GemmConfig;
-    if m <= 16 {
-        GemmConfig::tile_16x64_k16()
-    } else if m <= 32 {
+    if m <= 32 {
+        // 32x64_k16 is slightly faster than 16x64 even for M=1..16 on this GPU
+        // (fewer tile launches / better weight streaming).
         GemmConfig::tile_32x64_k16()
     } else {
         GemmConfig::tile_64x64_k16()
     }
+}
+
+/// Shape-aware config selection for inference GEMMs.
+///
+/// For small-M, very wide-N projections (LM head: e.g. 1x1024x151936) the
+/// kernel is weight-bandwidth bound; 64x64_k32 is ~2.3x faster than 16x64_k16
+/// despite padding M to 64. Other shapes keep the tuned small-M configs.
+#[cfg(feature = "rocm")]
+fn select_config_for(m: usize, k: usize, n: usize) -> crate::t0::gemm_gen::GemmConfig {
+    use crate::t0::gemm_gen::GemmConfig;
+    if m <= 16 && n >= 8192 && k >= 512 && k % 32 == 0 {
+        GemmConfig::tile_64x64_k32()
+    } else {
+        select_config(m)
+    }
+}
+
+/// Padded M dimension for a given (m, k, n) under `select_config_for`.
+#[cfg(feature = "rocm")]
+pub fn m_pad_for(m: usize, k: usize, n: usize) -> usize {
+    let cfg = select_config_for(m, k, n);
+    pad_tile(m, cfg.tile_m)
 }
 
 /// Padded size for tile alignment
@@ -334,7 +358,7 @@ fn dispatch_gemm_forward(
 ) -> Result<GpuBuffer, String> {
     use crate::t0::gemm_gen::{self, GemmConfig};
 
-    let cfg = select_config(m);
+    let cfg = select_config_for(m, k, n);
     let m_pad = pad_tile(m, cfg.tile_m);
     let n_pad = pad_tile(n, cfg.tile_n);
 
@@ -352,8 +376,9 @@ fn dispatch_gemm_forward(
         cfg.lds_total(),
     )?;
 
-    let y_buf = runtime.alloc_f32(m_pad * n_pad)?;
-    y_buf.zero();
+    // Output is fully overwritten by the GEMM grid (covers m_pad × n_pad);
+    // no CPU-side zeroing needed.
+    let y_buf = runtime.alloc_f32_uninit(m_pad * n_pad)?;
 
     // CRITICAL: pass n_pad as N (output stride) to prevent out-of-bounds column
     // writes from wrapping to the next row when N < tile_n.

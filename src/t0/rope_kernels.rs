@@ -295,7 +295,8 @@ mod tests {
             out_buf.gpu_addr() => u64,
             d_model => u32,
             n_tokens => u32,
-            0u32 => u32  // pos_base
+            0u32 => u32,  // pos_base
+            10000.0f32 => f32  // rope_theta
         ];
         let (grid_x, _) = rope_grid(n_tokens);
         rt.dispatch(&kernel, [grid_x, 1, 1], &ka).expect("dispatch");

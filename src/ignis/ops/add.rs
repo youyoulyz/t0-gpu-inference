@@ -28,8 +28,8 @@ pub fn add(a: &Tensor, b: &Tensor, _device: &Arc<KfdDevice>) -> Result<Tensor, S
     let n = a.numel();
     let runtime = a.runtime().clone();
 
-    // Allocate output
-    let out_buf = runtime.alloc_f32(n)?;
+    // Allocate output (fully overwritten elementwise, no zero needed)
+    let out_buf = runtime.alloc_f32_uninit(n)?;
 
     // Build kernel via block_dsl (cached by name in compile_dsl)
     let kernel = {

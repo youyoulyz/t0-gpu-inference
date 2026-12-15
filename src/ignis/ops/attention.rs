@@ -483,6 +483,87 @@ pub fn flash_attention_prefill(
         super::super::tensor::DType::F32, "flash_prefill_out"))
 }
 
+/// Flash Attention for prefill → bf16 output in padded GEMM layout `[m_pad, q_dim]`.
+///
+/// Same computation as `flash_attention_prefill`, but writes bf16 directly so
+/// the downstream Wo projection can use `matmul_with_bf16_x` and skip the
+/// f32→bf16 conversion dispatch.
+#[cfg(feature = "rocm")]
+pub fn flash_attention_prefill_to_bf16(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    m_pad: usize,
+    runtime: &Arc<GpuRuntime>,
+) -> Result<GpuBuffer, String> {
+    crate::profile_scope!("flash_attention_prefill");
+    use crate::t0::flash_attn_kernels as fak;
+
+    let q_shape = q.shape();
+    let k_shape = k.shape();
+    let seq_len = q_shape[0];
+    let kv_len = k_shape[0];
+    assert_eq!(q_shape[1], n_heads * head_dim);
+    assert_eq!(k_shape[1], n_kv_heads * head_dim);
+
+    let gqa_ratio_log2 = (n_heads / n_kv_heads).trailing_zeros() as u8;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let kv_stride = (n_kv_heads * head_dim) as u32;
+    let q_stride = (n_heads * head_dim) as u32;
+
+    let out_buf = runtime.alloc((m_pad * n_heads * head_dim * 2 + 255) & !255)?;
+    if m_pad > seq_len {
+        out_buf.zero();
+    }
+
+    if head_dim == 128 {
+        // Fast path: single-wave per (head,row) kernel, register-carried state.
+        let kernel_name = format!("flash_attn_prefill_w32_bf16_128_gqa{}", n_heads / n_kv_heads);
+        let kernel = runtime.ensure_kernel_blockdsl(&kernel_name, || {
+            fak::build_flash_attn_prefill_w32_bf16(gqa_ratio_log2)
+        })?;
+        let ka = crate::kernargs![
+            q.buffer_arc().gpu_addr() => u64,
+            k.buffer_arc().gpu_addr() => u64,
+            v.buffer_arc().gpu_addr() => u64,
+            out_buf.gpu_addr() => u64,
+            scale => f32,
+            kv_stride => u32,
+            q_stride => u32,
+            pos as u32 => u32
+        ];
+        runtime.dispatch(&kernel, [n_heads as u32 * 32, seq_len as u32, 1], &ka)?;
+        return Ok(out_buf);
+    }
+
+    let kernel_name = format!("flash_attn_prefill_bf16_{}_gqa{}", head_dim, n_heads / n_kv_heads);
+    let kernel = runtime.ensure_kernel_blockdsl(&kernel_name, || {
+        fak::build_flash_attn_prefill_bf16(head_dim as u32, gqa_ratio_log2)
+    })?;
+    let ka = crate::kernargs![
+        q.buffer_arc().gpu_addr() => u64,
+        k.buffer_arc().gpu_addr() => u64,
+        v.buffer_arc().gpu_addr() => u64,
+        out_buf.gpu_addr() => u64,
+        scale => f32,
+        head_dim as u32 => u32,
+        kv_len as u32 => u32,
+        kv_stride => u32,
+        n_heads as u32 => u32,
+        q_stride => u32,
+        pos as u32 => u32
+    ];
+
+    let (gx, gy) = fak::flash_attn_prefill_grid(n_heads as u32, head_dim as u32, seq_len as u32);
+    runtime.dispatch(&kernel, [gx, gy, 1], &ka)?;
+
+    Ok(out_buf)
+}
+
 /// Flash Attention decode → bf16 output (for downstream matmul).
 ///
 /// Same algorithm as flash_attention_decode but writes bf16 output directly

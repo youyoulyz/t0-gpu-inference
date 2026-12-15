@@ -672,7 +672,11 @@ pub fn rmsnorm_to_bf16(
     let bf16_bytes = rows_padded * out_stride * 2;
     let alloc_bytes = (bf16_bytes + 255) & !255;
     let out_buf = runtime.alloc(alloc_bytes)?;
-    out_buf.zero();
+    // Zero only when there is actual padding (extra rows or padded columns);
+    // otherwise every element is written by the kernel.
+    if rows_padded > rows || out_stride > dim {
+        out_buf.zero();
+    }
 
     let kernel = runtime.ensure_kernel_blockdsl("rmsnorm_to_bf16", || rk::build_rmsnorm_to_bf16())?;
     let (grid_x, _) = rk::rmsnorm_to_bf16_grid(rows as u32);

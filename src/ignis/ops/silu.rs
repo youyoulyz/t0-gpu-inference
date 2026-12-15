@@ -247,3 +247,75 @@ fn read_f32(buf: &GpuBuffer, n: usize) -> Vec<f32> {
 fn write_f32(buf: &GpuBuffer, data: &[f32]) {
     buf.write(unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) });
 }
+
+/// Prefill fused SiLU-gate → bf16 from a concatenated `[seq, 2*ffn_dim]` buffer.
+///
+/// Computes `out[row, col] = silu(fused[row, col]) * fused[row, ffn_dim + col]`
+/// and writes bf16 into a zero-padded `[m_pad, ffn_dim]` buffer ready for
+/// `matmul_with_bf16_x` (down projection).
+#[cfg(feature = "rocm")]
+pub fn silu_gate_fused_to_bf16(
+    fused: &Tensor,
+    rows: usize,
+    ffn_dim: usize,
+    m_pad: usize,
+) -> Result<GpuBuffer, String> {
+    crate::profile_scope!("silu_gate_bf16");
+    let runtime = fused.runtime();
+    assert_eq!(fused.shape(), &[rows, 2 * ffn_dim], "silu_gate_fused_to_bf16: unexpected fused shape");
+
+    let kernel = {
+        let cached = runtime.get_kernel("bdsl_silu_fused_to_bf16");
+        if let Some(k) = cached {
+            k
+        } else {
+            use crate::t0::block_dsl::BlockKernel;
+            use crate::t0::ir::Target;
+            let wg: u32 = 256;
+            let mut kb = BlockKernel::new("bdsl_silu_fused_to_bf16", wg);
+            let gu_ptr = kb.arg_ptr("gu");
+            let out_ptr = kb.arg_ptr("out");
+            let ffn_dim_arg = kb.arg_u32("ffn_dim");
+
+            let tid = kb.arange(0, wg);
+            let pid = kb.program_id(0);
+            let zero = kb.const_u32(0);
+            let two = kb.const_u32(2);
+
+            let ffn2 = ffn_dim_arg.mul(&mut kb, two);
+            let gu_row = pid.mul(&mut kb, ffn2);
+            let out_row = pid.mul(&mut kb, ffn_dim_arg);
+            let up_base = gu_row.add(&mut kb, ffn_dim_arg);
+
+            let iter = kb.for_range(zero, ffn_dim_arg, wg);
+            {
+                let col = iter.add(&mut kb, tid);
+                let mask = col.lt(&mut kb, ffn_dim_arg);
+                let gate_off = gu_row.add(&mut kb, col);
+                let up_off = up_base.add(&mut kb, col);
+                let g = kb.load(gu_ptr, gate_off, mask);
+                let u = kb.load(gu_ptr, up_off, mask);
+                let result = g.silu(&mut kb).mul(&mut kb, u);
+                let out_off = out_row.add(&mut kb, col);
+                kb.store_bf16(out_ptr, out_off, result, mask);
+            }
+            kb.end_for(iter);
+
+            let compiled = kb.compile(Target::GFX1100)?;
+            runtime.compile_dsl(compiled)?
+        }
+    };
+
+    let out_buf = runtime.alloc((m_pad * ffn_dim * 2 + 255) & !255)?;
+    if m_pad > rows {
+        out_buf.zero();
+    }
+    let grid_x = rows as u32 * 256;
+    let ka = crate::kernargs![
+        fused.gpu_addr() => u64,
+        out_buf.gpu_addr() => u64,
+        ffn_dim as u32 => u32
+    ];
+    runtime.dispatch(&kernel, [grid_x, 1, 1], &ka)?;
+    Ok(out_buf)
+}

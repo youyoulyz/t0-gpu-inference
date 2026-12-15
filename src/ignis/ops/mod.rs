@@ -20,3 +20,4 @@ pub mod softmax;
 pub mod rope;
 pub mod qk_norm;
 pub mod attention;
+pub mod prefill;
