@@ -31,56 +31,45 @@ use crate::kfd::{KfdDevice, AqlQueue, GpuBuffer, GpuKernel, KernelLoadConfig, Di
 // aligned_size instead of being unmapped/freed. Next allocation of the
 // same size pops from cache (zero syscalls, same VA + mapping).
 
-/// GPU buffer pool with size-keyed caching.
+/// GPU buffer pool with size-keyed caching (delegates to kfd::BufferPoolInner).
+///
+/// Buffers allocated through `runtime.alloc*` are recycled on Drop, avoiding
+/// KFD ALLOC/MAP/UNMAP/FREE ioctls + mmap/munmap per intermediate tensor.
 #[cfg(feature = "rocm")]
 pub struct BufferPool {
-    cache: Mutex<HashMap<usize, Vec<GpuBuffer>>>,
-    device: Arc<KfdDevice>,
-    cached_bytes: std::sync::atomic::AtomicUsize,
+    inner: Arc<crate::kfd::BufferPoolInner>,
 }
 
 #[cfg(feature = "rocm")]
 impl BufferPool {
     pub fn new(device: &Arc<KfdDevice>) -> Self {
-        Self {
-            cache: Mutex::new(HashMap::new()),
-            device: Arc::clone(device),
-            cached_bytes: std::sync::atomic::AtomicUsize::new(0),
-        }
+        Self { inner: crate::kfd::BufferPoolInner::new(device) }
     }
 
     /// Allocate a VRAM buffer. Checks cache first, falls back to device alloc.
     pub fn alloc(&self, n_bytes: usize) -> Result<GpuBuffer, String> {
-        let aligned = ((n_bytes + 4095) / 4096) * 4096;
-        let mut cache = self.cache.lock().unwrap();
-        if let Some(bufs) = cache.get_mut(&aligned) {
-            if let Some(buf) = bufs.pop() {
-                self.cached_bytes.fetch_sub(aligned, std::sync::atomic::Ordering::Relaxed);
-                return Ok(buf);
-            }
-        }
-        drop(cache);
-        self.device.alloc_vram(n_bytes)
+        self.inner.alloc(n_bytes)
     }
 
-    /// Return a buffer to the pool instead of freeing it.
+    /// Return a buffer to the pool. For pooled buffers this is equivalent to drop.
     pub fn recycle(&self, buf: GpuBuffer) {
-        let size = buf.size;
-        let mut cache = self.cache.lock().unwrap();
-        cache.entry(size).or_default().push(buf);
-        self.cached_bytes.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        drop(buf);
     }
 
     /// Free all cached buffers.
     pub fn clear(&self) {
-        let mut cache = self.cache.lock().unwrap();
-        cache.clear();
-        self.cached_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.inner.clear();
     }
 
     /// Total bytes currently cached.
     pub fn cached_bytes(&self) -> usize {
-        self.cached_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        self.inner.cached_bytes()
+    }
+
+    /// Enter/leave an async dispatch epoch (defers recycling of dropped buffers
+    /// until after the GPU has been synchronized).
+    pub fn set_async(&self, active: bool) {
+        self.inner.set_async(active);
     }
 }
 
@@ -111,6 +100,12 @@ pub struct GpuRuntime {
     /// Queue poisoned flag: set after GPU timeout/reset to prevent further dispatches
     /// that would cause cascading hangs on the already-corrupted queue.
     poisoned: std::sync::atomic::AtomicBool,
+    /// Cached RoPE cos/sin tables: key = (theta_bits << 32) | head_dim.
+    /// Value = (max_positions, GPU buffer laid out [max_pos, 2*half_dim] f32).
+    pub rope_tables: Mutex<HashMap<u64, (usize, Arc<GpuBuffer>)>>,
+    /// Reusable GTT staging buffer for fast GPU→CPU readback (BAR reads are
+    /// ~10 MB/s uncached; GPU copies into cacheable GTT, CPU reads ~13 GB/s).
+    d2h_buf: Mutex<Option<GpuBuffer>>,
     /// Deferred synchronization mode: when true, dispatch() uses submit_batch()
     /// (no doorbell ring) instead of submit() + wait_idle(). Caller must call
     /// end_defer_sync() to ring doorbell once and synchronize.
@@ -147,6 +142,8 @@ impl GpuRuntime {
             bf16_cache: Mutex::new(HashMap::new()),
             args_cache: Mutex::new(HashMap::new()),
             poisoned: std::sync::atomic::AtomicBool::new(false),
+            rope_tables: Mutex::new(HashMap::new()),
+            d2h_buf: Mutex::new(None),
             defer_sync: std::sync::atomic::AtomicBool::new(false),
             defer_count: std::sync::atomic::AtomicU32::new(0),
         }))
@@ -170,6 +167,8 @@ impl GpuRuntime {
             bf16_cache: Mutex::new(HashMap::new()),
             args_cache: Mutex::new(HashMap::new()),
             poisoned: std::sync::atomic::AtomicBool::new(false),
+            rope_tables: Mutex::new(HashMap::new()),
+            d2h_buf: Mutex::new(None),
             defer_sync: std::sync::atomic::AtomicBool::new(false),
             defer_count: std::sync::atomic::AtomicU32::new(0),
         }))
@@ -513,6 +512,7 @@ impl GpuRuntime {
     pub fn begin_defer_sync(&self) {
         self.defer_sync.store(true, std::sync::atomic::Ordering::Relaxed);
         self.defer_count.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.buffer_pool.set_async(true);
     }
 
     /// End deferred synchronization mode.
@@ -527,14 +527,17 @@ impl GpuRuntime {
         self.defer_sync.store(false, std::sync::atomic::Ordering::Relaxed);
         self.defer_count.store(0, std::sync::atomic::Ordering::Relaxed);
 
-        if count > 0 {
+        let result = if count > 0 {
             self.queue.wait_idle().map_err(|e| {
                 self.mark_poisoned();
                 e
             })
         } else {
             Ok(())
-        }
+        };
+        // GPU is quiescent now — safe to release deferred buffers into the pool.
+        self.buffer_pool.set_async(false);
+        result
     }
 
     // ── BF16 weight cache ──
@@ -607,6 +610,14 @@ impl GpuRuntime {
         Ok(buf)
     }
 
+    /// Allocate an f32 buffer without zeroing. Only for buffers whose every
+    /// consumed element is completely overwritten by the consumer kernel
+    /// (e.g. GEMM outputs, elementwise outputs).
+    pub fn alloc_f32_uninit(&self, n: usize) -> Result<GpuBuffer, String> {
+        let bytes = ((n * 4).max(512) + 511) & !511;
+        self.buffer_pool.alloc(bytes)
+    }
+
     /// Return a buffer to the pool for reuse (instead of dropping/freeing).
     pub fn recycle(&self, buf: GpuBuffer) {
         self.buffer_pool.recycle(buf);
@@ -614,14 +625,71 @@ impl GpuRuntime {
 
     // ── Debug helpers ──
 
-    /// Read f32 values from a GPU buffer.
+    /// Fast GPU→CPU readback via a GTT staging buffer + GPU memcpy kernel.
+    /// Falls back to a direct (slow, uncached) BAR read if the request cannot
+    /// be staged (e.g. buffer too small for 16-byte vectorized overrun).
+    pub fn read_bytes_fast(&self, buf: &GpuBuffer, n_bytes: usize) -> Result<Vec<u8>, String> {
+        if n_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        self.wait_idle()?;
+        let n_elems = (n_bytes + 3) / 4;
+        let n_4elems = (n_elems + 3) / 4;
+        let copy_bytes4 = n_4elems * 16;
+        if copy_bytes4 > buf.size {
+            let mut out = vec![0u8; n_bytes];
+            buf.read(&mut out);
+            return Ok(out);
+        }
+        {
+            let mut guard = self.d2h_buf.lock().unwrap();
+            let need_alloc = match guard.as_ref() {
+                Some(g) => g.size < copy_bytes4,
+                None => true,
+            };
+            if need_alloc {
+                let alloc_size = ((copy_bytes4 + 4095) / 4096) * 4096;
+                *guard = Some(self.device.alloc_gtt(alloc_size)?);
+            }
+        }
+        let kernel = self.ensure_kernel_blockdsl("gpu_memcpy_x4", || {
+            crate::t0::elementwise_kernels::build_memcpy_x4()
+        })?;
+        let guard = self.d2h_buf.lock().unwrap();
+        let gtt = guard.as_ref().unwrap();
+        let ka = crate::kernargs![
+            buf.gpu_addr() => u64,
+            gtt.gpu_addr() => u64,
+            n_4elems as u32 => u32
+        ];
+        let grid_x = crate::t0::elementwise_kernels::elementwise_grid_x4(n_elems as u32);
+        self.dispatch(&kernel, [grid_x, 1, 1], &ka)?;
+        self.wait_idle()?;
+        let mut out = vec![0u8; n_bytes];
+        gtt.read(&mut out);
+        Ok(out)
+    }
+
+    /// Read f32 values from a GPU buffer (fast GTT-staged path).
     pub fn read_f32(&self, buf: &GpuBuffer, n: usize) -> Vec<f32> {
-        let _ = self.queue.wait_idle();
-        let mut data = vec![0f32; n];
-        buf.read(unsafe {
-            std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, n * 4)
-        });
-        data
+        match self.read_bytes_fast(buf, n * 4) {
+            Ok(bytes) => {
+                let mut data = vec![0f32; n];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(), data.as_mut_ptr() as *mut u8, n * 4);
+                }
+                data
+            }
+            Err(_) => {
+                let _ = self.queue.wait_idle();
+                let mut data = vec![0f32; n];
+                buf.read(unsafe {
+                    std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, n * 4)
+                });
+                data
+            }
+        }
     }
 
     /// Write f32 values to a GPU buffer.

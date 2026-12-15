@@ -236,7 +236,7 @@ const _: () = assert!(std::mem::size_of::<AqlDispatchPacket>() == 64);
 // =============================================================================
 
 extern "C" {
-    fn open(pathname: *const u8, flags: i32) -> i32;
+    fn open(pathname: *const std::os::raw::c_char, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn mmap(addr: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn munmap(addr: *mut u8, length: usize) -> i32;
@@ -336,7 +336,7 @@ impl KfdDevice {
         // Open /dev/dri/renderDXXX — detect correct minor from KFD topology
         let render_minor = Self::detect_drm_render_minor(gpu_id).unwrap_or(128);
         let drm_path = format!("/dev/dri/renderD{}\0", render_minor);
-        let drm_fd = unsafe { open(drm_path.as_ptr(), 2) };
+        let drm_fd = unsafe { open(drm_path.as_ptr() as *const std::os::raw::c_char, 2) };
         if drm_fd < 0 {
             unsafe { close(kfd_fd); }
             return Err(format!("Failed to open /dev/dri/renderD{}: {}", render_minor, std::io::Error::last_os_error()));
@@ -352,8 +352,14 @@ impl KfdDevice {
         // Without this, doorbell writes for AQL queues are not processed by CP/MEC
         if ver.minor_version >= 14 {
             let mut rt = KfdRuntimeEnableArgs::default();
-            ioctl_safe(kfd_fd, AMDKFD_IOC_RUNTIME_ENABLE, &mut rt as *mut _ as *mut u8)?;
-            eprintln!("[KFD] Runtime enabled (caps=0x{:X})", rt.capabilities_mask);
+            // RUNTIME_ENABLE only configures debug-mode runtime support; on
+            // multi-GPU systems a non-responsive secondary GPU can make the
+            // ioctl time out. Treat it as best-effort so AQL dispatch can
+            // still proceed on the target GPU.
+            match ioctl_safe(kfd_fd, AMDKFD_IOC_RUNTIME_ENABLE, &mut rt as *mut _ as *mut u8) {
+                Ok(()) => eprintln!("[KFD] Runtime enabled (caps=0x{:X})", rt.capabilities_mask),
+                Err(e) => eprintln!("[KFD] Runtime enable failed (continuing): {}", e),
+            }
         }
 
         // Event page + CREATE_EVENT — tinygrad does this before creating queues
@@ -463,7 +469,7 @@ impl KfdDevice {
     /// KFD driver may temporarily refuse open() while GPU is resetting.
     fn open_kfd_with_retry() -> Result<RawFd, String> {
         for attempt in 0..5 {
-            let fd = unsafe { open(b"/dev/kfd\0".as_ptr(), 2 /* O_RDWR */) };
+            let fd = unsafe { open(b"/dev/kfd\0".as_ptr() as *const std::os::raw::c_char, 2 /* O_RDWR */) };
             if fd >= 0 {
                 return Ok(fd);
             }
@@ -715,6 +721,7 @@ impl KfdDevice {
             host_ptr,
             size: aligned_size,
             device: Arc::clone(self),
+            pool: None,
         })
     }
 
@@ -1003,6 +1010,9 @@ pub struct GpuBuffer {
     pub host_ptr: *mut u8,
     pub size: usize,
     device: Arc<KfdDevice>,
+    /// Optional recycling pool. When set, Drop returns the raw allocation to the
+    /// pool instead of issuing UNMAP/FREE ioctls (huge per-op latency win).
+    pool: Option<Arc<BufferPoolInner>>,
 }
 
 // GpuBuffer is Send+Sync because it wraps GPU memory accessed via mmap
@@ -1013,26 +1023,13 @@ impl GpuBuffer {
     /// Write data from CPU to GPU buffer
     pub fn write(&self, data: &[u8]) {
         assert!(data.len() <= self.size, "write overflow: {} > {}", data.len(), self.size);
+        // Bulk memcpy is >10x faster than per-8-byte volatile stores (the latter
+        // dominated model load time). A SeqCst fence flushes WC buffers before
+        // any subsequent doorbell/readback.
         unsafe {
-            // Use volatile writes to ensure WC (write-combine) mapped memory 
-            // is properly flushed to GPU. Regular memcpy may leave data in
-            // CPU write-combine buffers, causing GPU to read stale data.
-            let dst = self.host_ptr;
-            let src = data.as_ptr();
-            // Write in 8-byte chunks for efficiency, then remaining bytes
-            let n8 = data.len() / 8;
-            let rem = data.len() % 8;
-            for i in 0..n8 {
-                let val = std::ptr::read_unaligned(src.add(i * 8) as *const u64);
-                std::ptr::write_volatile(dst.add(i * 8) as *mut u64, val);
-            }
-            let base = n8 * 8;
-            for i in 0..rem {
-                std::ptr::write_volatile(dst.add(base + i), *src.add(base + i));
-            }
-            // Force WC flush: mfence ensures all prior stores are globally visible
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.host_ptr, data.len());
         }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Read data from GPU buffer to CPU
@@ -1103,6 +1100,7 @@ impl GpuBuffer {
             host_ptr: unsafe { parent.host_ptr.add(offset) },
             size,
             device: parent.device.clone(),
+            pool: None,
         }
     }
 
@@ -1116,6 +1114,7 @@ impl GpuBuffer {
             host_ptr: gpu_addr as *mut u8,
             size,
             device,
+            pool: None,
         }
     }
 }
@@ -1126,23 +1125,172 @@ impl Drop for GpuBuffer {
         if self.handle == 0 {
             return;
         }
-        unsafe {
-            munmap(self.host_ptr, self.size);
+        if let Some(pool) = self.pool.take() {
+            let raw = RawBuffer {
+                handle: self.handle,
+                va_addr: self.va_addr,
+                host_ptr: self.host_ptr,
+                size: self.size,
+            };
+            self.handle = 0; // ownership transferred to the pool
+            pool.recycle_raw(raw);
+            return;
         }
-        // Unmap from GPU
-        let mut gpu_ids = [self.device.gpu_id];
+        self.device.free_raw_buffer(self.handle, self.host_ptr, self.size);
+    }
+}
+
+impl KfdDevice {
+    /// Unmap and free a raw buffer allocation (used by Drop and by BufferPoolInner
+    /// when evicting/clearing cached buffers).
+    pub(crate) fn free_raw_buffer(&self, handle: u64, host_ptr: *mut u8, size: usize) {
+        unsafe {
+            munmap(host_ptr, size);
+        }
+        let mut gpu_ids = [self.gpu_id];
         let mut unmap = KfdUnmapMemoryArgs {
-            handle: self.handle,
+            handle,
             device_ids_array_ptr: gpu_ids.as_mut_ptr() as u64,
             n_devices: 1,
             n_success: 0,
         };
-        let _ = ioctl_safe(self.device.kfd_fd, AMDKFD_IOC_UNMAP_MEMORY,
+        let _ = ioctl_safe(self.kfd_fd, AMDKFD_IOC_UNMAP_MEMORY,
             &mut unmap as *mut _ as *mut u8);
-        // Free GPU memory
-        let mut free = KfdFreeMemoryArgs { handle: self.handle };
-        let _ = ioctl_safe(self.device.kfd_fd, AMDKFD_IOC_FREE_MEMORY,
+        let mut free = KfdFreeMemoryArgs { handle };
+        let _ = ioctl_safe(self.kfd_fd, AMDKFD_IOC_FREE_MEMORY,
             &mut free as *mut _ as *mut u8);
+    }
+}
+
+// =============================================================================
+// BufferPoolInner — recycle GPU buffers to avoid per-op alloc/free ioctls
+// =============================================================================
+
+/// Raw (unowned) buffer allocation kept by the pool.
+pub(crate) struct RawBuffer {
+    pub handle: u64,
+    pub va_addr: u64,
+    pub host_ptr: *mut u8,
+    pub size: usize,
+}
+unsafe impl Send for RawBuffer {}
+unsafe impl Sync for RawBuffer {}
+
+/// Shared buffer pool state. Buffers allocated through the pool carry an Arc to
+/// this struct; when dropped they return here instead of calling KFD UNMAP/FREE.
+///
+/// Async safety: while `async_active` is set (defer_sync epoch), dropped buffers
+/// go to a `pending` list and are NOT reused until `set_async(false)` (called
+/// after wait_idle). This prevents a CPU-side zero/write to a recycled buffer
+/// from racing with an in-flight GPU kernel that still reads the old contents.
+pub struct BufferPoolInner {
+    free: std::sync::Mutex<std::collections::HashMap<usize, Vec<RawBuffer>>>,
+    pending: std::sync::Mutex<Vec<RawBuffer>>,
+    async_active: std::sync::atomic::AtomicBool,
+    cached_bytes: std::sync::atomic::AtomicUsize,
+    device: Arc<KfdDevice>,
+}
+
+const BUFFER_POOL_MAX_CACHED_BYTES: usize = 1 << 30; // 1 GiB cap
+
+impl BufferPoolInner {
+    pub fn new(device: &Arc<KfdDevice>) -> Arc<Self> {
+        Arc::new(Self {
+            free: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending: std::sync::Mutex::new(Vec::new()),
+            async_active: std::sync::atomic::AtomicBool::new(false),
+            cached_bytes: std::sync::atomic::AtomicUsize::new(0),
+            device: Arc::clone(device),
+        })
+    }
+
+    pub fn alloc(self: &Arc<Self>, n_bytes: usize) -> Result<GpuBuffer, String> {
+        let aligned = ((n_bytes + 4095) / 4096) * 4096;
+        {
+            let mut free = self.free.lock().unwrap();
+            if let Some(bufs) = free.get_mut(&aligned) {
+                if let Some(raw) = bufs.pop() {
+                    self.cached_bytes.fetch_sub(raw.size, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(GpuBuffer {
+                        handle: raw.handle,
+                        va_addr: raw.va_addr,
+                        host_ptr: raw.host_ptr,
+                        size: raw.size,
+                        device: Arc::clone(&self.device),
+                        pool: Some(Arc::clone(self)),
+                    });
+                }
+            }
+        }
+        let mut buf = self.device.alloc_vram(aligned)?;
+        buf.pool = Some(Arc::clone(self));
+        Ok(buf)
+    }
+
+    pub fn recycle_raw(&self, raw: RawBuffer) {
+        if self.async_active.load(std::sync::atomic::Ordering::Relaxed) {
+            self.pending.lock().unwrap().push(raw);
+            return;
+        }
+        self.push_free(raw);
+    }
+
+    fn push_free(&self, raw: RawBuffer) {
+        let cur = self.cached_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        if cur + raw.size > BUFFER_POOL_MAX_CACHED_BYTES {
+            self.device.free_raw_buffer(raw.handle, raw.host_ptr, raw.size);
+            return;
+        }
+        self.cached_bytes.fetch_add(raw.size, std::sync::atomic::Ordering::Relaxed);
+        let size = raw.size;
+        self.free.lock().unwrap().entry(size).or_default().push(raw);
+    }
+
+    /// Move pending (deferred) buffers into the free cache. Call after GPU wait.
+    pub fn flush_pending(&self) {
+        let pending = {
+            let mut p = self.pending.lock().unwrap();
+            std::mem::take(&mut *p)
+        };
+        for raw in pending {
+            self.push_free(raw);
+        }
+    }
+
+    /// Set async epoch state. When leaving async (false), flush pending buffers.
+    pub fn set_async(&self, active: bool) {
+        self.async_active.store(active, std::sync::atomic::Ordering::Relaxed);
+        if !active {
+            self.flush_pending();
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut free = self.free.lock().unwrap();
+        for (_, bufs) in free.drain() {
+            for raw in bufs {
+                self.device.free_raw_buffer(raw.handle, raw.host_ptr, raw.size);
+            }
+        }
+        drop(free);
+        let pending = {
+            let mut p = self.pending.lock().unwrap();
+            std::mem::take(&mut *p)
+        };
+        for raw in pending {
+            self.device.free_raw_buffer(raw.handle, raw.host_ptr, raw.size);
+        }
+        self.cached_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for BufferPoolInner {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
