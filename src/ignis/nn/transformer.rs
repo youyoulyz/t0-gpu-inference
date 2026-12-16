@@ -267,7 +267,8 @@ impl TransformerLayer {
         // Prefill: batch all dispatches of this layer asynchronously and wait
         // once at layer end. BufferPoolInner defers recycling dropped buffers
         // until after the wait, keeping in-flight GPU buffers intact.
-        let use_defer = x.shape()[0] >= 1;
+        // T0_NO_DEFER forces the fully synchronous path (diagnostic).
+        let use_defer = x.shape()[0] >= 1 && std::env::var_os("T0_NO_DEFER").is_none();
         if use_defer {
             self.runtime.begin_defer_sync();
         }
