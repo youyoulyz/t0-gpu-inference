@@ -22,7 +22,7 @@ pub struct Linear {
     pub out_features: usize,
     runtime: Arc<GpuRuntime>,
     /// Cached bf16 transposed weight [out_features, in_features] for GEMM
-    cached_wt_bf16: std::sync::OnceLock<Option<crate::kfd::GpuBuffer>>,
+    cached_wt_bf16: std::sync::OnceLock<Option<Arc<crate::kfd::GpuBuffer>>>,
 }
 
 #[cfg(feature = "rocm")]
@@ -59,6 +59,21 @@ impl Linear {
         })
     }
 
+    // Only used inside the private inference model during loading. Q/K/V
+    // and Gate/Up share fused caches and have no individual master tensor.
+    pub(crate) fn inference_slot(
+        runtime: &Arc<GpuRuntime>, in_features: usize, out_features: usize, name: &str,
+    ) -> Result<Self, String> {
+        let mut slot = Self::new(runtime, 1, 1, name)?;
+        slot.in_features = in_features;
+        slot.out_features = out_features;
+        Ok(slot)
+    }
+
+    pub(crate) fn share_bf16(&self, buffer: Arc<crate::kfd::GpuBuffer>) {
+        assert!(self.cached_wt_bf16.set(Some(buffer)).is_ok());
+    }
+
     /// Create from existing weight tensor.
     pub fn from_weight(weight: Tensor, runtime: &Arc<GpuRuntime>) -> Self {
         let shape = weight.shape().to_vec();
@@ -75,18 +90,21 @@ impl Linear {
     /// Pre-set the cached bf16 transposed weight (for fast loading).
     /// Use this to avoid the f32→bf16 conversion on first forward pass.
     pub fn set_cached_wt_bf16(&self, wt_bf16: crate::kfd::GpuBuffer) {
-        let _ = self.cached_wt_bf16.set(Some(wt_bf16));
+        let _ = self.cached_wt_bf16.set(Some(Arc::new(wt_bf16)));
     }
 
     /// Get (or compute) the cached bf16 transposed weight.
     pub fn get_cached_wt_bf16(&self) -> Option<&crate::kfd::GpuBuffer> {
         let val = self.cached_wt_bf16.get_or_init(|| {
+            if self.weight.numel() != self.in_features * self.out_features {
+                return None;
+            }
             let wt = super::super::ops::bf16_matmul::precompute_wt_bf16(
                 &self.runtime, self.weight.buffer(), self.in_features, self.out_features,
             );
-            Some(wt.ok()).flatten()
+            wt.ok().map(Arc::new)
         });
-        val.as_ref()
+        val.as_deref()
     }
 }
 
@@ -118,15 +136,10 @@ impl Module for Linear {
         }
 
         // Default: GPU bf16 WMMA GEMM with cached bf16 weight
-        let wt_bf16 = self.cached_wt_bf16.get_or_init(|| {
-            let wt = super::super::ops::bf16_matmul::precompute_wt_bf16(
-                &self.runtime, self.weight.buffer(), k, n,
-            );
-            Some(wt.ok()).flatten()
-        });
-
-        if let Some(wt) = wt_bf16 {
+        if let Some(wt) = self.get_cached_wt_bf16() {
             super::super::ops::bf16_matmul::matmul_with_wt_bf16(input, wt, m, k, n, &self.runtime)
+        } else if self.weight.numel() != k * n {
+            Err("individual projection unavailable on a fused inference layer".into())
         } else {
             super::super::ops::bf16_matmul::matmul(input, &self.weight, &self.runtime.device)
         }

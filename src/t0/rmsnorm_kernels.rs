@@ -473,3 +473,62 @@ mod tests {
         eprintln!("✓ RMSNorm forward GPU: {}×{}, max_err={:.2e}", rows, cols, max_err);
     }
 }
+
+/// One wave per Qwen3-4B row. Preserve the old 256-thread reduction tree
+/// without exchanging partial sums through LDS between waves.
+pub fn build_rmsnorm_2560_wave_bf16() -> BlockKernel {
+    let mut kb = BlockKernel::new("rmsnorm_2560_wave_bf16", 32);
+    let x = kb.arg_ptr("x");
+    let weight = kb.arg_ptr("weight");
+    let out = kb.arg_ptr("out");
+    let cols = kb.arg_u32("cols");
+    let eps = kb.arg_f32("eps");
+    let stride = kb.arg_u32("out_stride");
+    let lane = kb.thread_id();
+    let row = kb.program_id(0);
+    let base = row.mul(&mut kb, cols);
+    let zero = kb.const_u32(0);
+    let init = kb.const_f32(0.);
+    let width = kb.const_u32(32);
+    let all = lane.lt(&mut kb, width);
+    let (i, acc) = kb.for_range_accs(zero, cols, 256, &[init; 8]);
+    let start = base.add(&mut kb, i).add(&mut kb, lane);
+    let mut next = Vec::new();
+    for (j, sum) in acc.into_iter().enumerate() {
+        let band = kb.const_u32(j as u32 * 32);
+        let offset = start.add(&mut kb, band);
+        let v = kb.load(x, offset, all);
+        let square = v.mul(&mut kb, v);
+        next.push(sum.add(&mut kb, square));
+    }
+    let mut sums = kb.end_for_accs(i, &next);
+    for sum in &mut sums {
+        *sum = kb.wave_reduce_sum_val(*sum);
+    }
+    // Same XOR 4, 2, 1 order as the original eight wave leaders.
+    for step in [4, 2, 1] {
+        for j in 0..step {
+            sums[j] = sums[j].add(&mut kb, sums[j + step]);
+        }
+    }
+    let dim = cols.to_f32(&mut kb);
+    let rstd = sums[0].div(&mut kb, dim).add(&mut kb, eps).rsqrt(&mut kb);
+    let dst = row.mul(&mut kb, stride);
+    let i = kb.for_range(zero, cols, 32);
+    let col = i.add(&mut kb, lane);
+    let src = base.add(&mut kb, col);
+    let offset = dst.add(&mut kb, col);
+    let v = kb.load(x, src, all);
+    let w = kb.load(weight, col, all);
+    let y = v.mul(&mut kb, rstd).mul(&mut kb, w);
+    kb.store_bf16(out, offset, y, all);
+    kb.end_for(i);
+    kb
+}
+
+#[test]
+fn qwen3_4b_norm_compiles_without_lds() {
+    let kernel = build_rmsnorm_2560_wave_bf16().compile_via_ssa(Target::GFX1100).unwrap();
+    assert_eq!(kernel.workgroup_size, [32, 1, 1]);
+    assert_eq!(kernel.lds_size, 0);
+}

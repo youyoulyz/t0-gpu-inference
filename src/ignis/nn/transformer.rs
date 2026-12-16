@@ -69,6 +69,13 @@ impl TransformerLayer {
         config: &Qwen3Config,
         layer_idx: usize,
     ) -> Result<Self, String> {
+        Self::build(runtime, config, layer_idx, false)
+    }
+
+    pub(crate) fn build(
+        runtime: &Arc<GpuRuntime>, config: &Qwen3Config, layer_idx: usize, inference: bool,
+    ) -> Result<Self, String> {
+        let linear = if inference { Linear::inference_slot } else { Linear::new };
         let dim = config.hidden_size;
         let n_heads = config.num_attention_heads;
         let n_kv_heads = config.num_key_value_heads;
@@ -80,16 +87,16 @@ impl TransformerLayer {
 
         Ok(Self {
             // Q projection: [hidden_size, q_dim]  (q_dim = n_heads * head_dim, may != hidden_size)
-            wq: Linear::new(runtime, dim, q_dim, &format!("{}_wq", prefix))?,
+            wq: linear(runtime, dim, q_dim, &format!("{}_wq", prefix))?,
             // K projection: [hidden_size, kv_dim]  (GQA: kv_dim < q_dim when kv_heads < heads)
-            wk: Linear::new(runtime, dim, kv_dim, &format!("{}_wk", prefix))?,
+            wk: linear(runtime, dim, kv_dim, &format!("{}_wk", prefix))?,
             // V projection: [hidden_size, kv_dim]
-            wv: Linear::new(runtime, dim, kv_dim, &format!("{}_wv", prefix))?,
+            wv: linear(runtime, dim, kv_dim, &format!("{}_wv", prefix))?,
             // Output projection: [q_dim, hidden_size]
-            wo: Linear::new(runtime, q_dim, dim, &format!("{}_wo", prefix))?,
-            w_gate: Linear::new(runtime, dim, ffn_dim, &format!("{}_gate", prefix))?,
-            w_up: Linear::new(runtime, dim, ffn_dim, &format!("{}_up", prefix))?,
-            w_down: Linear::new(runtime, ffn_dim, dim, &format!("{}_down", prefix))?,
+            wo: linear(runtime, q_dim, dim, &format!("{}_wo", prefix))?,
+            w_gate: linear(runtime, dim, ffn_dim, &format!("{}_gate", prefix))?,
+            w_up: linear(runtime, dim, ffn_dim, &format!("{}_up", prefix))?,
+            w_down: linear(runtime, ffn_dim, dim, &format!("{}_down", prefix))?,
             attn_norm_gamma: {
                 let mut g = Tensor::from_f32(runtime, &vec![1.0f32; dim], &[dim],
                     &format!("{}_attn_norm", prefix))?;
@@ -291,6 +298,18 @@ impl TransformerLayer {
         // For decode, fuse rmsnorm + f32→bf16 conversion to save 1 dispatch
         let attn_pad_k = (self.dim as u32 + 15) / 16 * 16;
 
+        let mut start = ISOLATED.with(|slot| slot.borrow().as_ref().map(|_| std::time::Instant::now()));
+        let mut checkpoint = |name| -> Result<(), String> {
+            if let Some(t) = start {
+                self.runtime.wait_idle()?;
+                let elapsed = t.elapsed();
+                ISOLATED.with(|slot| {
+                    *slot.borrow_mut().as_mut().unwrap().entry(name).or_default() += elapsed;
+                });
+                start = Some(std::time::Instant::now());
+            }
+            Ok(())
+        };
         // h_attn holds the rmsnorm output in f32 (for prefill/debug) or None (fused decode)
         let (q, k, v, _qkv_holder, h_attn) = if seq_len == 1 {
             if let Some(Some(wt)) = self.wqkv_bf16.get() {
@@ -326,12 +345,15 @@ impl TransformerLayer {
                 x, &self.attn_norm_gamma, seq_len, self.dim,
                 self.dim, m_pad, &self.runtime,
             )?;
+            checkpoint("attn_norm")?;
             let qkv = ops::bf16_matmul::matmul_with_bf16_x(
                 &h_bf16, wt, seq_len, self.dim, n_fused, &self.runtime,
             )?;
+            checkpoint("qkv")?;
             let (q, k, v) = ops::prefill::split_qkv(
                 &qkv, seq_len, self.q_dim, self.kv_dim, &self.runtime,
             )?;
+            checkpoint("split")?;
             (q, k, v, Some(qkv), None)
         } else {
             let h = ops::rmsnorm::rmsnorm(x, &self.attn_norm_gamma, device)?;
@@ -407,6 +429,7 @@ impl TransformerLayer {
         let k_3d = k.reshape(&[seq_len, kv_heads, hd]);
         let v_3d = v.reshape(&[seq_len, kv_heads, hd]);
 
+        checkpoint("qk_rope")?;
         let write_pos = kv_cache.position();
         if dbg && layer_idx == 0 {
             eprintln!("  [L{}] kv_pos={} write_pos={} seq_len={} kv_len={}",
@@ -420,6 +443,7 @@ impl TransformerLayer {
             kv_cache.append_many_async(&self.runtime, layer_idx, &k_3d, &v_3d)?;
         }
 
+        checkpoint("kv")?;
         let kv_len = write_pos + seq_len;
         let k_addr = kv_cache.buf_gpu_addr() + kv_cache.k_offset(layer_idx, 0) as u64;
         let v_addr = kv_cache.buf_gpu_addr() + kv_cache.v_offset(layer_idx, 0) as u64;
@@ -456,6 +480,7 @@ impl TransformerLayer {
                 self.n_heads, self.n_kv_heads, self.d_head,
                 write_pos, m_pad, &self.runtime,
             )?;
+            checkpoint("attention")?;
             match self.wo.get_cached_wt_bf16() {
                 Some(wo_wt) => ops::bf16_matmul::matmul_with_bf16_x(
                     &attn_bf16, wo_wt, seq_len, self.q_dim, self.dim, &self.runtime,
@@ -470,6 +495,7 @@ impl TransformerLayer {
                 }
             }
         };
+        checkpoint("wo")?;
         let x2 = ops::add::add(x, &proj_out, device)?;
 
         // === FFN sub-layer ===
@@ -517,12 +543,15 @@ impl TransformerLayer {
                 &x2, &self.ffn_norm_gamma, seq_len, self.dim,
                 self.dim, m_pad_gu, &self.runtime,
             )?;
+            checkpoint("add_norm")?;
             let gu = ops::bf16_matmul::matmul_with_bf16_x(
                 &h2_bf16, gu_wt, seq_len, self.dim, n_fused, &self.runtime,
             )?;
+            checkpoint("gate_up")?;
             let silu_bf16 = ops::silu::silu_gate_fused_to_bf16(
                 &gu, seq_len, self.ffn_dim, m_pad_down,
             )?;
+            checkpoint("silu")?;
             match self.w_down.get_cached_wt_bf16() {
                 Some(wt) => ops::bf16_matmul::matmul_with_bf16_x(
                     &silu_bf16, wt, seq_len, self.ffn_dim, self.dim, &self.runtime,
@@ -543,7 +572,9 @@ impl TransformerLayer {
             self.w_down.forward(&silu_out)?
         };
 
+        checkpoint("down")?;
         let result = ops::add::add(&x2, &ffn_out, device)?;
+        checkpoint("add")?;
         Ok(result)
     }
 }
@@ -571,4 +602,26 @@ impl Module for TransformerLayer {
             &mut self.q_norm_gamma, &mut self.k_norm_gamma,
         ]
     }
+}
+
+#[cfg(feature = "rocm")]
+type Timings = std::collections::BTreeMap<&'static str, std::time::Duration>;
+
+#[cfg(feature = "rocm")]
+thread_local! {
+    static ISOLATED: std::cell::RefCell<Option<Timings>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Diagnostic only. Includes host setup and queue waits, changes overlap.
+#[cfg(feature = "rocm")]
+pub fn isolated_prefill_times(run: impl FnOnce() -> Result<(), String>) -> Result<Timings, String> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { ISOLATED.set(None); }
+    }
+    ISOLATED.with(|slot| assert!(slot.borrow().is_none()));
+    ISOLATED.set(Some(Timings::new()));
+    let _reset = Reset;
+    run()?;
+    Ok(ISOLATED.take().unwrap())
 }

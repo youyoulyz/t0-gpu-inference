@@ -1,0 +1,20 @@
+load_ms=9062.4 device_used_MiB=Some(7702)
+M first_ms min_ms median_ms p90_ms std_ms tok/s TFLOPS MFU@123T_pct hash top10
+32 85.576 26.206 26.245 26.305 0.038 1219.3 8.901 7.24 e645075ecd3ad355 [3974, 220, 1156, 6722, 2326, 4226, 2701, 1372, 3403, 1378]
+device_peak_MiB M=32 Some(8036)
+isolated_ms M=32 empty_wait_us=0.023 add=0.603 add_norm=1.024 attention=2.107 attn_norm=0.753 down=5.436 gate_up=9.077 kv=0.641 qk_rope=1.053 qkv=2.766 silu=1.220 split=0.810 wo=2.697
+64 30.605 30.458 30.721 30.792 0.101 2083.3 15.203 12.36 d726964b881824c2 [6722, 3974, 220, 1156, 18374, 92999, 4226, 2062, 65063, 271]
+device_peak_MiB M=64 Some(8050)
+isolated_ms M=64 empty_wait_us=0.022 add=0.668 add_norm=1.085 attention=3.890 attn_norm=0.803 down=5.864 gate_up=10.638 kv=0.696 qk_rope=1.086 qkv=2.672 silu=1.276 split=0.882 wo=3.113
+128 40.682 40.608 41.129 41.316 0.230 3112.2 22.752 18.50 6a3b65044cac4812 [6722, 65063, 2062, 2146, 9338, 100429, 1112, 271, 92999, 220]
+device_peak_MiB M=128 Some(8073)
+isolated_ms M=128 empty_wait_us=0.023 add=0.714 add_norm=2.567 attention=7.515 attn_norm=2.205 down=7.069 gate_up=11.449 kv=0.723 qk_rope=1.216 qkv=3.441 silu=1.299 split=0.907 wo=3.830
+256 72.574 72.303 72.846 72.962 0.203 3514.3 25.814 20.99 596abea05a85e9dc [17, 16, 18, 15, 19, 20, 24, 22, 21, 23]
+device_peak_MiB M=256 Some(8119)
+isolated_ms M=256 empty_wait_us=0.023 add=0.807 add_norm=2.736 attention=19.830 attn_norm=2.278 down=9.859 gate_up=22.962 kv=0.784 qk_rope=1.395 qkv=5.821 silu=1.657 split=0.922 wo=4.955
+512 169.272 168.564 169.029 169.881 0.566 3029.1 22.474 18.27 6659b97d1ad11cb5 [304, 5805, 198, 2337, 77273, 271, 389, 18493, 15279, 258]
+device_peak_MiB M=512 Some(8212)
+isolated_ms M=512 empty_wait_us=0.025 add=1.069 add_norm=3.271 attention=65.529 attn_norm=2.565 down=22.137 gate_up=45.792 kv=0.982 qk_rope=1.927 qkv=10.380 silu=3.065 split=1.260 wo=12.064
+1024 448.347 447.928 448.359 448.876 0.545 2283.9 17.288 14.06 145ebc155a9b3f1e [13, 11568, 624, 382, 785, 576, 11, 271, 1773, 198]
+device_peak_MiB M=1024 Some(8398)
+isolated_ms M=1024 empty_wait_us=0.023 add=1.560 add_norm=4.595 attention=266.377 attn_norm=3.312 down=47.697 gate_up=69.329 kv=1.179 qk_rope=2.732 qkv=21.104 silu=5.661 split=1.621 wo=25.216

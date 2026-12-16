@@ -46,7 +46,7 @@ impl Qwen3Config {
             num_attention_heads: 32,
             num_key_value_heads: 8,
             head_dim: 128,
-            intermediate_size: 12288,
+            intermediate_size: 9728,
             vocab_size: 151936,
             max_position_embeddings: 40960,
             rms_norm_eps: 1e-6,
@@ -193,7 +193,7 @@ mod tests {
         assert_eq!(cfg.num_attention_heads, 32);
         assert_eq!(cfg.num_key_value_heads, 8);
         assert_eq!(cfg.head_dim(), 128);
-        assert_eq!(cfg.intermediate_size, 12288);
+        assert_eq!(cfg.intermediate_size, 9728);
         assert_eq!(cfg.q_dim(), 4096);
         assert_eq!(cfg.kv_dim(), 1024);
         cfg.validate().unwrap();

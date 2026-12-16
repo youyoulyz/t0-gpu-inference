@@ -678,8 +678,15 @@ pub fn rmsnorm_to_bf16(
         out_buf.zero();
     }
 
-    let kernel = runtime.ensure_kernel_blockdsl("rmsnorm_to_bf16", || rk::build_rmsnorm_to_bf16())?;
-    let (grid_x, _) = rk::rmsnorm_to_bf16_grid(rows as u32);
+    // Avoid cross-wave partial reductions on large 4B prefills. Very short
+    // prompts need multiple waves per row to occupy the device.
+    let (kernel, grid_x) = if dim == 2560 && rows >= 128 {
+        (runtime.ensure_kernel_blockdsl("rmsnorm_2560_wave_bf16", rk::build_rmsnorm_2560_wave_bf16)?,
+         rows as u32 * 32)
+    } else {
+        (runtime.ensure_kernel_blockdsl("rmsnorm_to_bf16", rk::build_rmsnorm_to_bf16)?,
+         rk::rmsnorm_to_bf16_grid(rows as u32).0)
+    };
 
     let ka = crate::kernargs![
         x.buffer_arc().gpu_addr() => u64,

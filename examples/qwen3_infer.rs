@@ -31,7 +31,7 @@ fn main() {
 
     // 2. Load model
     eprintln!("[2/5] Loading model from {}...", args.model_path);
-    let mut model = t0_gpu::ignis::safetensors::load_qwen3_model_from_dir(
+    let mut model = t0_gpu::ignis::safetensors::load_qwen3_inference(
         &runtime, &args.model_path,
     ).expect("Failed to load model");
     eprintln!("  Parameters: {:.2}M", model.param_count() as f64 / 1e6);
@@ -45,9 +45,9 @@ fn main() {
     // 4. Create KV cache
     eprintln!("[4/5] Allocating KV cache...");
     let kv_config = t0_gpu::ignis::kv_cache::KvCacheConfig {
-        num_layers: model.config.num_layers,
-        num_kv_heads: model.config.num_key_value_heads,
-        head_dim: model.config.head_dim,
+        num_layers: model.config().num_layers,
+        num_kv_heads: model.config().num_key_value_heads,
+        head_dim: model.config().head_dim,
         max_seq_len: args.max_seq_len,
     };
     let mut kv_cache = t0_gpu::ignis::kv_cache::KvCache::new(&runtime, kv_config)
@@ -62,9 +62,9 @@ fn main() {
     if args.debug_logits {
         use t0_gpu::ignis::kv_cache::KvCacheConfig;
         let kv_config = KvCacheConfig {
-            num_layers: model.config.num_layers,
-            num_kv_heads: model.config.num_key_value_heads,
-            head_dim: model.config.head_dim,
+            num_layers: model.config().num_layers,
+            num_kv_heads: model.config().num_key_value_heads,
+            head_dim: model.config().head_dim,
             max_seq_len: args.max_seq_len,
         };
         let mut debug_kv = t0_gpu::ignis::kv_cache::KvCache::new(&runtime, kv_config).unwrap();

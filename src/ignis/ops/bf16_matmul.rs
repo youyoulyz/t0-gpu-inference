@@ -307,6 +307,22 @@ fn select_config(m: usize) -> crate::t0::gemm_gen::GemmConfig {
 #[cfg(feature = "rocm")]
 fn select_config_for(m: usize, k: usize, n: usize) -> crate::t0::gemm_gen::GemmConfig {
     use crate::t0::gemm_gen::GemmConfig;
+    // Qwen3-4B on gfx1100. Match measured dimensions only. All of these
+    // shapes are tile-aligned, including the loader's [N,K] weight layout.
+    // Keep the normal selector for decode and unmeasured lengths.
+    match (k, n, m) {
+        (2560, 19456, 128 | 512 | 1024)
+        | (9728, 2560, 512 | 1024)
+        | (2560, 6144, 256 | 512 | 1024) => return GemmConfig::tile_128x64_k16(),
+        (2560, 19456, 256) => return GemmConfig::tile_128x64_k32(),
+        (4096, 2560, 512 | 1024) => return GemmConfig::tile_64x64_k32(),
+        (9728 | 4096, 2560, 32) => return GemmConfig::tile_32x64_k32(),
+        (2560, 6144, 32) => return GemmConfig::tile_32x128_k16(),
+        (9728, 2560, 64 | 128) | (4096, 2560, 64) | (2560, 6144, 64) => {
+            return GemmConfig::tile_32x64_k16();
+        }
+        _ => {}
+    }
     if m <= 16 && n >= 8192 && k >= 512 && k % 32 == 0 {
         GemmConfig::tile_64x64_k32()
     } else {
@@ -999,4 +1015,22 @@ mod gemm_debug_tests {
             eprintln!("GEMM {}x{}x{}: y_norm={:.4} e_norm={:.4} rel={:.2}%", m, k, n, y_norm, e_norm, rel * 100.0);
         }
     }
+}
+
+#[cfg(all(test, feature = "rocm"))]
+#[test]
+fn qwen3_4b_tiles_match_padded_inputs() {
+    for (k, n) in [(2560, 6144), (4096, 2560), (2560, 19456), (9728, 2560)] {
+        for m in [32, 64, 128, 256, 512, 1024] {
+            let cfg = select_config_for(m, k, n);
+            assert!(cfg.is_feasible() && cfg.split_k.is_none());
+            assert_eq!(m_pad_for(m, k, n), m);
+            assert_eq!(n % cfg.tile_n as usize, 0);
+            assert_eq!(k % cfg.tile_k as usize, 0);
+        }
+        for m in [33, 63, 65, 127, 257, 513] {
+            assert_eq!(select_config_for(m, k, n).name(), select_config(m).name());
+        }
+    }
+    assert_eq!(m_pad_for(1, 2560, 151936), 64);
 }

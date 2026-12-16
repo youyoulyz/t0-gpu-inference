@@ -37,13 +37,25 @@ impl LanguageModel {
         runtime: &Arc<GpuRuntime>,
         config: &Qwen3Config,
     ) -> Result<Self, String> {
+        Self::build(runtime, config, false)
+    }
+
+    pub(crate) fn build(
+        runtime: &Arc<GpuRuntime>, config: &Qwen3Config, inference: bool,
+    ) -> Result<Self, String> {
         config.validate()?;
 
-        let embedding = Embedding::new(runtime, config.vocab_size, config.hidden_size, "emb")?;
+        let mut embedding = if inference {
+            Embedding::new(runtime, 1, 1, "emb")?
+        } else {
+            Embedding::new(runtime, config.vocab_size, config.hidden_size, "emb")?
+        };
+        embedding.vocab_size = config.vocab_size;
+        embedding.dim = config.hidden_size;
 
         let mut layers = Vec::new();
         for i in 0..config.num_layers {
-            layers.push(TransformerLayer::from_config(runtime, config, i)?);
+            layers.push(TransformerLayer::build(runtime, config, i, inference)?);
         }
 
         let mut final_norm_gamma = Tensor::from_f32(
@@ -54,7 +66,8 @@ impl LanguageModel {
         // LM head: always [hidden_size, vocab_size]
         // If tie_word_embeddings, lm_head.weight will be replaced by embedding.weight
         // during weight loading (they share the same tensor).
-        let lm_head = Linear::new(runtime, config.hidden_size, config.vocab_size, "lm_head")?;
+        let linear = if inference { Linear::inference_slot } else { Linear::new };
+        let lm_head = linear(runtime, config.hidden_size, config.vocab_size, "lm_head")?;
 
         Ok(Self {
             embedding, layers, final_norm_gamma, lm_head,

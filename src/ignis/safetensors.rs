@@ -360,6 +360,16 @@ pub fn load_qwen3_into_model(
     paths: &[impl AsRef<std::path::Path>],
     model: &mut crate::ignis::nn::model::LanguageModel,
 ) -> Result<(), String> {
+    load_weights(runtime, paths, model, false)
+}
+
+#[cfg(feature = "rocm")]
+fn load_weights(
+    runtime: &std::sync::Arc<crate::ignis::gpu_context::GpuRuntime>,
+    paths: &[impl AsRef<std::path::Path>],
+    model: &mut crate::ignis::nn::model::LanguageModel,
+    inference: bool,
+) -> Result<(), String> {
     use crate::ignis::tensor::Tensor;
     use std::sync::Arc;
 
@@ -392,6 +402,29 @@ pub fn load_qwen3_into_model(
     let find_required = |name: &str| -> Result<(&[u8], &[usize]), String> {
         find(name).ok_or_else(|| format!("missing or non-BF16 tensor {}", name))
     };
+
+    // Refuse incomplete checkpoints before any fused dispatch can fall
+    // back to an individual projection without a master weight.
+    if inference {
+        let c = &model.config;
+        let check = |name: &str, expected: &[usize]| -> Result<(), String> {
+            let (bytes, shape) = find_required(name)?;
+            if shape != expected || bytes.len() != 2 * expected.iter().product::<usize>() {
+                return Err(format!("invalid BF16 shape or size for {name}, expected {expected:?}"));
+            }
+            Ok(())
+        };
+        let h = c.hidden_size;
+        check("model.embed_tokens.weight", &[c.vocab_size, h])?;
+        if !c.tie_word_embeddings { check("lm_head.weight", &[c.vocab_size, h])?; }
+        check("model.norm.weight", &[h])?;
+        for i in 0..c.num_layers {
+            for (name, n) in [("input_layernorm", h), ("post_attention_layernorm", h),
+                              ("self_attn.q_norm", c.head_dim()), ("self_attn.k_norm", c.head_dim())] {
+                check(&format!("model.layers.{i}.{name}.weight"), &[n])?;
+            }
+        }
+    }
 
     // Helpers ---------------------------------------------------------------
     fn bf16_bytes_to_f32_vec(raw: &[u8]) -> Vec<f32> {
@@ -500,19 +533,26 @@ pub fn load_qwen3_into_model(
         }
 
         for (suffix, linear) in [
-            ("self_attn.q_proj.weight", &mut layer.wq as *mut _),
-            ("self_attn.k_proj.weight", &mut layer.wk as *mut _),
-            ("self_attn.v_proj.weight", &mut layer.wv as *mut _),
-            ("self_attn.o_proj.weight", &mut layer.wo as *mut _),
-            ("mlp.gate_proj.weight", &mut layer.w_gate as *mut _),
-            ("mlp.up_proj.weight", &mut layer.w_up as *mut _),
-            ("mlp.down_proj.weight", &mut layer.w_down as *mut _),
+            ("self_attn.q_proj.weight", &mut layer.wq),
+            ("self_attn.k_proj.weight", &mut layer.wk),
+            ("self_attn.v_proj.weight", &mut layer.wv),
+            ("self_attn.o_proj.weight", &mut layer.wo),
+            ("mlp.gate_proj.weight", &mut layer.w_gate),
+            ("mlp.up_proj.weight", &mut layer.w_up),
+            ("mlp.down_proj.weight", &mut layer.w_down),
         ] {
             let key = format!("{}.{}", prefix, suffix);
-            if let Some((raw, shape)) = find(&key) {
-                // SAFETY: each mutable pointer is distinct and used immediately.
-                let lin = unsafe { &mut *linear };
-                assign_weight_fast(lin, raw, shape, runtime);
+            if inference {
+                let (raw, shape) = find_required(&key)?;
+                let (n, k) = (linear.out_features, linear.in_features);
+                if shape != [n, k] || raw.len() != n * k * 2 {
+                    return Err(format!("invalid projection {key}"));
+                }
+                if matches!(suffix, "self_attn.o_proj.weight" | "mlp.down_proj.weight") {
+                    linear.set_cached_wt_bf16(upload_padded_bf16(raw, n, k, runtime)?);
+                }
+            } else if let Some((raw, shape)) = find(&key) {
+                assign_weight_fast(linear, raw, shape, runtime);
             }
         }
 
@@ -585,11 +625,18 @@ pub fn load_qwen3_into_model(
         let (embed_raw, embed_shape) = find_required("model.embed_tokens.weight")?;
         let n = embed_shape[0];
         let k = embed_shape[1];
-        let wt_bf16 = upload_padded_bf16(embed_raw, n, k, runtime)?;
-        model.lm_head.set_cached_wt_bf16(wt_bf16);
+        if inference && n % 64 == 0 && k % 16 == 0 {
+            model.lm_head.share_bf16(model.embedding.weight.buffer_arc().clone());
+        } else {
+            model.lm_head.set_cached_wt_bf16(upload_padded_bf16(embed_raw, n, k, runtime)?);
+        }
         eprintln!("[Safetensors] Tied lm_head.weight → embedding.weight (bf16 cached)");
     } else if let Some((raw, shape)) = find("lm_head.weight") {
-        model.lm_head.weight = transpose_bf16_cpu(raw, shape[0], shape[1], runtime);
+        if inference {
+            model.lm_head.set_cached_wt_bf16(upload_padded_bf16(raw, shape[0], shape[1], runtime)?);
+        } else {
+            model.lm_head.weight = transpose_bf16_cpu(raw, shape[0], shape[1], runtime);
+        }
         eprintln!("[Safetensors] Assigned lm_head.weight (transposed)");
     }
 
@@ -656,6 +703,72 @@ pub fn load_qwen3_model_from_dir(
     // (lm_head.weight is loaded from file and transposed, or tied to embedding)
 
     Ok(model)
+}
+
+/// Inference-only handle. Never expose the underlying training interface.
+#[cfg(feature = "rocm")]
+pub struct Qwen3Inference(crate::ignis::nn::model::LanguageModel);
+
+#[cfg(feature = "rocm")]
+impl Qwen3Inference {
+    pub fn config(&self) -> &crate::ignis::nn::config::Qwen3Config { &self.0.config }
+
+    /// Logical checkpoint size, independent of fused storage and weight sharing.
+    pub fn param_count(&self) -> usize {
+        let c = self.config();
+        let h = c.hidden_size;
+        let projections = h * (2 * c.q_dim() + 2 * c.kv_dim() + 3 * c.intermediate_size);
+        let norm = 2 * (h + c.head_dim());
+        let tables = if c.tie_word_embeddings { 1 } else { 2 };
+        c.num_layers * (projections + norm) + h + tables * h * c.vocab_size
+    }
+
+    pub fn generate(
+        &mut self, ids: &[u32], max_tokens: usize, temperature: f32, top_p: f32,
+        eos_id: u32, cache: &mut crate::ignis::kv_cache::KvCache,
+    ) -> Result<Vec<u32>, String> {
+        check_inference_mode()?;
+        self.0.generate(ids, max_tokens, temperature, top_p, eos_id, cache)
+    }
+
+    pub fn forward_prefill(
+        &mut self, ids: &[u32], cache: &mut crate::ignis::kv_cache::KvCache,
+    ) -> Result<crate::ignis::tensor::Tensor, String> {
+        check_inference_mode()?;
+        self.0.forward_prefill(ids, cache)
+    }
+
+    pub fn forward_decode(
+        &mut self, token: u32, pos: usize, cache: &mut crate::ignis::kv_cache::KvCache,
+    ) -> Result<crate::ignis::tensor::Tensor, String> {
+        check_inference_mode()?;
+        self.0.forward_decode(token, pos, cache)
+    }
+}
+
+#[cfg(feature = "rocm")]
+fn check_inference_mode() -> Result<(), String> {
+    if std::env::var("T0_PRECISE").as_deref() == Ok("1") {
+        return Err("T0_PRECISE requires load_qwen3_model_from_dir".into());
+    }
+    Ok(())
+}
+
+/// Load BF16 projections directly. Preserve the original loader for training
+/// and for explicit benchmark comparisons with T0_KEEP_F32_WEIGHTS=1.
+#[cfg(feature = "rocm")]
+pub fn load_qwen3_inference(
+    runtime: &std::sync::Arc<crate::ignis::gpu_context::GpuRuntime>, dir: &str,
+) -> Result<Qwen3Inference, String> {
+    check_inference_mode()?;
+    if std::env::var("T0_KEEP_F32_WEIGHTS").as_deref() == Ok("1") {
+        return load_qwen3_model_from_dir(runtime, dir).map(Qwen3Inference);
+    }
+    let config = crate::ignis::nn::config::Qwen3Config::from_file(dir)?;
+    let paths = discover_safetensors_files(dir)?;
+    let mut model = crate::ignis::nn::model::LanguageModel::build(runtime, &config, true)?;
+    load_weights(runtime, &paths, &mut model, true)?;
+    Ok(Qwen3Inference(model))
 }
 
 /// Qwen3 weight name mapping: safetensors name → Ignis layer path.
