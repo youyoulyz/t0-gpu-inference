@@ -1,0 +1,8 @@
+load_ms=8739.7 device_used_MiB=Some(7702)
+M first_ms min_ms median_ms p90_ms std_ms tok/s TFLOPS MFU@123T_pct hash top10
+512 230.542 140.973 142.321 142.838 0.572 3597.5 26.691 21.70 6659b97d1ad11cb5 [304, 5805, 198, 2337, 77273, 271, 389, 18493, 15279, 258]
+device_peak_MiB M=512 Some(8145)
+isolated_ms M=512 empty_wait_us=0.025 add=1.045 add_norm=3.172 attention=41.161 attn_norm=2.493 down=21.515 gate_up=45.808 kv=0.930 qk_rope=1.868 qkv=10.089 silu=3.024 split=1.214 wo=11.712
+1024 313.109 312.732 313.586 314.247 0.449 3265.4 24.718 20.10 145ebc155a9b3f1e [13, 11568, 624, 382, 785, 576, 11, 271, 1773, 198]
+device_peak_MiB M=1024 Some(8354)
+isolated_ms M=1024 empty_wait_us=0.025 add=1.562 add_norm=4.548 attention=132.561 attn_norm=3.311 down=47.499 gate_up=69.147 kv=1.174 qk_rope=2.744 qkv=20.967 silu=5.662 split=1.614 wo=24.821

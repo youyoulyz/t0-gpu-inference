@@ -521,11 +521,21 @@ pub fn flash_attention_prefill_to_bf16(
     }
 
     if head_dim == 128 {
-        // Fast path: single-wave per (head,row) kernel, register-carried state.
-        let kernel_name = format!("flash_attn_prefill_w32_bf16_128_gqa{}", n_heads / n_kv_heads);
-        let kernel = runtime.ensure_kernel_blockdsl(&kernel_name, || {
-            fak::build_flash_attn_prefill_w32_bf16(gqa_ratio_log2)
-        })?;
+        // Keep short prompts on the original path for greater wave parallelism.
+        let grouped = n_heads == 32 && n_kv_heads == 8 && seq_len >= 512
+            && std::env::var_os("T0_FA_BASELINE").is_none();
+        let (kernel, grid) = if grouped {
+            let kernel = runtime.ensure_kernel_blockdsl("fa_prefill_w32_bf16_128_gqa4_h4_v10", || {
+                fak::build_prefill_grouped(2, 4)
+            })?;
+            (kernel, [n_kv_heads as u32 * 32, seq_len as u32, 1])
+        } else {
+            let name = format!("flash_attn_prefill_w32_bf16_128_gqa{}", n_heads / n_kv_heads);
+            let kernel = runtime.ensure_kernel_blockdsl(&name, || {
+                fak::build_flash_attn_prefill_w32_bf16(gqa_ratio_log2)
+            })?;
+            (kernel, [n_heads as u32 * 32, seq_len as u32, 1])
+        };
         let ka = crate::kernargs![
             q.buffer_arc().gpu_addr() => u64,
             k.buffer_arc().gpu_addr() => u64,
@@ -536,7 +546,7 @@ pub fn flash_attention_prefill_to_bf16(
             q_stride => u32,
             pos as u32 => u32
         ];
-        runtime.dispatch(&kernel, [n_heads as u32 * 32, seq_len as u32, 1], &ka)?;
+        runtime.dispatch(&kernel, grid, &ka)?;
         return Ok(out_buf);
     }
 

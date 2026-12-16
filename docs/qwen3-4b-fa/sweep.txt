@@ -1,0 +1,22 @@
+17 pos=7 heads=1 121.6 us diff_bytes=0
+17 pos=7 heads=2 127.0 us diff_bytes=0
+17 pos=7 heads=4 146.7 us diff_bytes=0
+128 pos=0 heads=1 478.6 us diff_bytes=0
+128 pos=0 heads=2 352.4 us diff_bytes=0
+128 pos=0 heads=4 376.8 us diff_bytes=0
+256 pos=0 heads=1 681.8 us diff_bytes=0
+256 pos=0 heads=2 693.9 us diff_bytes=0
+256 pos=0 heads=4 727.5 us diff_bytes=0
+384 pos=0 heads=1 1281.3 us diff_bytes=0
+384 pos=0 heads=2 1040.3 us diff_bytes=0
+384 pos=0 heads=4 1089.3 us diff_bytes=0
+512 pos=0 heads=1 2087.8 us diff_bytes=0
+512 pos=0 heads=2 1505.6 us diff_bytes=0
+512 pos=0 heads=4 1492.2 us diff_bytes=0
+513 pos=123 heads=1 3037.9 us diff_bytes=0
+513 pos=123 heads=2 2099.4 us diff_bytes=0
+513 pos=123 heads=4 2029.2 us diff_bytes=0
+1024 pos=0 heads=1 8672.1 us diff_bytes=0
+1024 pos=0 heads=2 5007.6 us diff_bytes=0
+1024 pos=0 heads=4 4125.7 us diff_bytes=0
+M=1024 heads=4 exact_repeats=200

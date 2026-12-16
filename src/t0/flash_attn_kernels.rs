@@ -789,6 +789,18 @@ pub fn build_flash_attn_prefill_w32_bf16(gqa_ratio_log2: u8) -> BlockKernel {
 mod w32_kernel_tests {
     use super::*;
     #[test]
+    fn grouped_prefill_is_single_wave_without_lds() {
+        for heads in [2, 4] {
+            let ck = build_prefill_grouped(2, heads)
+                .compile_via_ssa(crate::t0::ir::Target::GFX1100)
+                .expect("compile grouped GQA prefill");
+            assert!(!ck.elf.is_empty());
+            assert_eq!(ck.workgroup_size, [32, 1, 1]);
+            assert_eq!(ck.lds_size, 0);
+        }
+    }
+
+    #[test]
     fn test_flash_attn_prefill_w32_bf16_compiles() {
         let kb = build_flash_attn_prefill_w32_bf16(1);
         let ck = kb.compile_via_ssa(crate::t0::ir::Target::GFX1100)
@@ -797,4 +809,94 @@ mod w32_kernel_tests {
         eprintln!("flash_attn_prefill_w32_bf16: {} bytes, wg={:?}, lds={}",
             ck.elf.len(), ck.workgroup_size, ck.lds_size);
     }
+}
+
+/// Share K/V across adjacent query heads for head_dim=128, BF16 output.
+/// One wave owns one row of `heads` queries within a single GQA group.
+pub fn build_prefill_grouped(log_ratio: u8, heads: usize) -> BlockKernel {
+    assert!(heads.is_power_of_two() && heads <= 1 << log_ratio);
+    let mut b = BlockKernel::new("prefill_grouped", 32);
+    let q = b.arg_ptr("Q");
+    let k = b.arg_ptr("K");
+    let v = b.arg_ptr("V");
+    let out = b.arg_ptr("out");
+    let scale = b.arg_f32("scale");
+    let kv_stride = b.arg_u32("kv_stride");
+    let q_stride = b.arg_u32("q_stride");
+    let pos = b.arg_u32("pos");
+    let lane = b.arange(0, 32);
+    let group = b.program_id(0);
+    let row = b.program_id(1);
+
+    let zero = b.const_u32(0);
+    let one = b.const_u32(1);
+    let all = lane.ge(&mut b, zero);
+    let z = b.const_f32(0.);
+    let neg = b.const_f32(f32::NEG_INFINITY);
+    let dim = b.const_u32(128);
+    let width = b.const_u32(128 * heads as u32);
+    let kv_head = group.shr(&mut b, log_ratio - heads.trailing_zeros() as u8);
+    let kv_base = kv_head.mul(&mut b, dim).add(&mut b, lane);
+    let h = group.mul(&mut b, width);
+    let base = row.mul(&mut b, q_stride).add(&mut b, h).add(&mut b, lane);
+    let mut queries = Vec::new();
+    for i in 0..4 * heads {
+        let offset = b.const_u32(i as u32 * 32);
+        let addr = base.add(&mut b, offset);
+        queries.push((addr, b.load(q, addr, all)));
+    }
+    let end = pos.add(&mut b, row).add(&mut b, one);
+    // Per query head: four weighted V sums, running maximum, partition sum.
+    let init = [z, z, z, z, neg, z].repeat(heads);
+    let (iter, mut state) = b.for_range_accs(zero, end, 1, &init);
+    let start = iter.mul(&mut b, kv_stride).add(&mut b, kv_base);
+    let mut keys = [z; 4];
+    let mut values = [z; 4];
+    for i in 0..4 {
+        let offset = b.const_u32(i as u32 * 32);
+        let addr = start.add(&mut b, offset);
+        keys[i] = b.load(k, addr, all);
+    }
+    // Keep the V loads between the exponentials and their first use.
+    // Interleaving each head's exp and multiply gave intermittent errors
+    // on gfx1100. Exercise this ordering with T0_FA_CHECKS in fa_sweep.
+    let mut factors = Vec::with_capacity(heads);
+    for (query, s) in queries.chunks_exact(4).zip(state.chunks_exact(6)) {
+        let mut p = [z; 4];
+        for i in 0..4 {
+            p[i] = query[i].1.mul(&mut b, keys[i]);
+        }
+        let lo = p[0].add(&mut b, p[1]);
+        let hi = p[2].add(&mut b, p[3]);
+        let partial = lo.add(&mut b, hi);
+        let dot = b.wave_reduce_sum_val(partial);
+        let score = dot.mul(&mut b, scale);
+        let max = s[4].max(&mut b, score);
+        let corr = s[4].sub(&mut b, max).exp(&mut b);
+        let weight = score.sub(&mut b, max).exp(&mut b);
+        factors.push((max, corr, weight));
+    }
+    for i in 0..4 {
+        let offset = b.const_u32(i as u32 * 32);
+        let addr = start.add(&mut b, offset);
+        values[i] = b.load(v, addr, all);
+    }
+    for (s, (max, corr, weight)) in state.chunks_exact_mut(6).zip(factors) {
+        for i in 0..4 {
+            let old = s[i].mul(&mut b, corr);
+            let pv = weight.mul(&mut b, values[i]);
+            s[i] = old.add(&mut b, pv);
+        }
+        s[4] = max;
+        s[5] = s[5].mul(&mut b, corr).add(&mut b, weight);
+    }
+    let result = b.end_for_accs(iter, &state);
+    for (query, s) in queries.chunks_exact(4).zip(result.chunks_exact(6)) {
+        let inv = s[5].rcp(&mut b);
+        for i in 0..4 {
+            let x = s[i].mul(&mut b, inv);
+            b.store_bf16(out, query[i].0, x, all);
+        }
+    }
+    b
 }

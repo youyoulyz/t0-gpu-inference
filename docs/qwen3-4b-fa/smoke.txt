@@ -1,0 +1,4 @@
+load_ms=14819.2 device_used_MiB=Some(1164)
+M first_ms min_ms median_ms p90_ms std_ms tok/s TFLOPS MFU@123T_pct hash top10
+512 114.714 46.000 46.090 46.653 0.289 11108.7 10.445 8.49 9f9429eb5acfc62c [304, 2337, 1112, 758, 9338, 220, 198, 2503, 13, 600]
+device_peak_MiB M=512 Some(1367)

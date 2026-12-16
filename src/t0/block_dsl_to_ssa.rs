@@ -195,6 +195,15 @@ fn translate_node(
             .ok_or_else(|| format!("BVal {} not found in val_map", bval.0))
     };
 
+    // An unsigned index is always >= 0. Avoid saving and restoring
+    // EXEC for unconditional accesses, preserving all other masks.
+    let always_true = |mask: &BVal| {
+        let nodes = kb.get_nodes();
+        matches!(&nodes[mask.0], BNode::GeU32(lhs, rhs)
+            if matches!(nodes[lhs.0], BNode::Arange { .. })
+                && matches!(nodes[rhs.0], BNode::ConstU32(0)))
+    };
+
     match node {
         // ── Arguments ──
         BNode::ArgPtr(name) => Ok(Some(f.arg_ptr(name))),
@@ -322,6 +331,9 @@ fn translate_node(
             let p = get(ptr)?;
             let idx = get(offsets)?;
             let m = get(mask)?;
+            if always_true(mask) {
+                return Ok(Some(f.load(p, idx, ScalarDType::F32)));
+            }
             let zero = f.const_f32(0.0);
             Ok(Some(f.load_masked(p, idx, m, zero, ScalarDType::F32)))
         }
@@ -372,7 +384,11 @@ fn translate_node(
             // Convert F32→BF16 via SSA cast (truncation: upper 16 bits of f32)
             let bf16_val = f.cast(v, ScalarDType::BF16);
             // Store with BF16 dtype — tile_ssa_lower selects Width::B16 automatically
-            f.store_masked(p, idx, bf16_val, m);
+            if always_true(mask) {
+                f.store(p, idx, bf16_val);
+            } else {
+                f.store_masked(p, idx, bf16_val, m);
+            }
             Ok(None)
         }
 
@@ -569,6 +585,27 @@ impl BlockKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_block_to_ssa_full_wave_memory_masks() {
+        use crate::t0::tile_ssa::TileOp;
+        for lower_bound in [0, 1] {
+            let mut b = BlockKernel::new("mask_test", 32);
+            let src = b.arg_ptr("src");
+            let dst = b.arg_ptr("dst");
+            let lane = b.arange(0, 32);
+            let bound = b.const_u32(lower_bound);
+            let mask = lane.ge(&mut b, bound);
+            let x = b.load(src, lane, mask);
+            b.store_bf16(dst, lane, x, mask);
+            let f = block_to_ssa(&b).unwrap();
+            let masked: Vec<_> = f.all_ops().iter().filter_map(|op| match op {
+                TileOp::Load { mask, .. } | TileOp::Store { mask, .. } => Some(mask.is_some()),
+                _ => None,
+            }).collect();
+            assert_eq!(masked, [lower_bound != 0; 2]);
+        }
+    }
 
     /// Test: BlockKernel vector_add → TileFunc SSA translation (no GPU).
     #[test]
